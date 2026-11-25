@@ -1,0 +1,551 @@
+// =====================================================================
+// Open Echo firmware v2 -- Arduino Uno R3 (ATmega328P) + TUSS4470
+// =====================================================================
+//
+// - Samples are streamed over the UART while they are converted: no sample
+//   buffer, so the sample count is not limited by the 2 KB of RAM.
+// - Bi-directional: the PC can read and change every setting at runtime
+//   (see protocol.h) and store them in EEPROM.
+// - Sampling is hardware-timed (free-running ADC, 13 us * prescaler/16).
+//   Commands are received by a small interrupt-driven buffer and executed
+//   only between pings, so they never disturb the sample timing.
+//
+// Pins (Uno):  D10 = PB2 = TUSS CS     D11 = MOSI   D12 = MISO   D13 = SCK
+//              D8  = PB0 = IO1         D9  = PB1 = IO2 (Timer1 OC1A burst output)
+//              D2  = PD2 = OUT_4 threshold comparator (INT0)
+//              A0  = ADC0 echo envelope
+
+#include "settings.h"
+#include "protocol.h"
+#include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/eeprom.h>
+#include <avr/pgmspace.h>
+#include <util/delay.h>
+#include <string.h>
+
+#ifndef FW_VERSION
+#error "sonar_settings.h not found or incomplete - add it as a tab in this sketch"
+#endif
+
+// ---------------------- compile-time checks ----------------------
+#define UBRR_VALUE ((F_CPU / 8UL / UART_BAUD) - 1)
+static_assert(F_CPU == 16000000UL, "Timing assumes a 16 MHz Uno");
+static_assert(F_CPU / 8UL / (UBRR_VALUE + 1) == UART_BAUD, "UART_BAUD is not exact at 16 MHz");
+static_assert(UART_BAUD >= 800000UL, "UART_BAUD too slow to stream one byte per 13 us sample");
+static_assert(MAX_SAMPLES <= 65000U, "MAX_SAMPLES must fit in 16 bits");
+static_assert(DEFAULT_BLINDZONE < DEFAULT_NUM_SAMPLES, "blind zone must be inside the ping");
+
+#define CS_LOW()  (PORTB &= ~_BV(PB2))
+#define CS_HIGH() (PORTB |= _BV(PB2))
+
+// ---------------------- settings ----------------------
+// Field order is part of the protocol (PKT_SETTINGS) -- keep in sync with Python.
+struct __attribute__((packed)) Settings {
+  uint16_t numSamples;
+  uint16_t blindzone;
+  uint32_t driveFreq;
+  uint16_t pingIntervalMs;
+  uint8_t  burstPulses;
+  uint8_t  depthMode;
+  uint8_t  swThreshold;
+  uint8_t  tussThreshold;
+  uint8_t  bpfReg;
+  uint8_t  lnaGain;
+  uint8_t  vdrvReg;
+  uint8_t  adcPrescaler;
+  uint8_t  streaming;
+};
+static_assert(sizeof(Settings) == SETTINGS_SIZE, "Settings layout changed - update protocol.h and Python");
+
+static const Settings DEFAULTS PROGMEM = {
+  DEFAULT_NUM_SAMPLES, DEFAULT_BLINDZONE, DEFAULT_DRIVE_FREQ, DEFAULT_PING_INTERVAL_MS,
+  DEFAULT_BURST_PULSES, DEFAULT_DEPTH_MODE, DEFAULT_SW_THRESHOLD, DEFAULT_TUSS_THRESHOLD,
+  DEFAULT_BPF_REG, DEFAULT_LNA_GAIN, DEFAULT_VDRV_REG, DEFAULT_ADC_PRESCALER, DEFAULT_STREAMING
+};
+
+static Settings S;            // active settings
+static uint16_t burstTop;     // Timer1 compare value for the drive frequency
+
+#define EE_MAGIC 0x4F45       // "OE"
+struct __attribute__((packed)) Stored {
+  uint16_t magic;
+  uint8_t  version;
+  Settings s;
+  uint8_t  chk;
+};
+static Stored EEMEM eeStored;
+
+// ---------------------- ISR state ----------------------
+static volatile uint8_t  togglesLeft;        // Timer1 burst
+static volatile uint8_t  detectedDepth;      // INT0 latch
+static volatile uint16_t sampleIndex;
+static volatile uint16_t depthDetectSample;
+
+#define RX_BUF_SIZE 64                       // power of two
+static uint8_t rxBuf[RX_BUF_SIZE];
+static volatile uint8_t rxHead;
+static uint8_t rxTail;
+
+static uint16_t pingSeq;
+static uint8_t  singleShot;
+
+// =====================================================================
+// UART
+// =====================================================================
+static void uartInit() {
+  UCSR0A = _BV(U2X0);
+  UBRR0  = UBRR_VALUE;
+  UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);               // 8N1
+  UCSR0B = _BV(TXEN0) | _BV(RXEN0) | _BV(RXCIE0);
+}
+
+static inline void uartPut(uint8_t b) {
+  while (!(UCSR0A & _BV(UDRE0)));
+  UDR0 = b;
+}
+
+ISR(USART_RX_vect) {
+  uint8_t b = UDR0;
+  uint8_t next = (rxHead + 1) & (RX_BUF_SIZE - 1);
+  if (next != rxTail) {                             // drop byte if buffer is full
+    rxBuf[rxHead] = b;
+    rxHead = next;
+  }
+}
+
+// ---------------------- packet TX ----------------------
+static uint8_t txChk;
+
+static inline void txByte(uint8_t b) { uartPut(b); txChk ^= b; }
+static inline void tx16(uint16_t w)  { txByte(w & 0xFF); txByte(w >> 8); }
+
+static void txBegin(uint8_t type, uint16_t len) {
+  uartPut(SYNC1);
+  uartPut(SYNC2);
+  txChk = 0;
+  txByte(type);
+  tx16(len);
+}
+
+static inline void txEnd() { uartPut(txChk); }
+
+static void sendTextP(PGM_P s) {
+  uint16_t n = strlen_P(s);
+  txBegin(PKT_TEXT, n);
+  while (n--) txByte(pgm_read_byte(s++));
+  txEnd();
+}
+
+static void sendSettings() {
+  txBegin(PKT_SETTINGS, 1 + sizeof(Settings));
+  txByte(PROTO_VERSION);
+  const uint8_t *p = (const uint8_t *)&S;
+  for (uint8_t i = 0; i < sizeof(Settings); i++) txByte(p[i]);
+  txEnd();
+}
+
+// =====================================================================
+// TUSS4470 over SPI (mode 1, MSB first, 1 MHz)
+// =====================================================================
+static void spiInit() {
+  PORTB |= _BV(PB2);                                       // CS idle high
+  DDRB  |= _BV(PB2) | _BV(PB3) | _BV(PB5);                 // CS, MOSI, SCK out
+  SPCR   = _BV(SPE) | _BV(MSTR) | _BV(CPHA) | _BV(SPR0);   // CPOL=0, CPHA=1, f/16
+}
+
+static uint8_t spiXfer(uint8_t b) {
+  SPDR = b;
+  while (!(SPSR & _BV(SPIF)));
+  return SPDR;
+}
+
+static uint8_t parity16(uint16_t v) {
+  uint8_t ones = 0;
+  while (v) { ones += v & 1; v >>= 1; }
+  return (ones + 1) & 1;                                   // odd parity
+}
+
+static uint8_t tussXfer(uint8_t b0, uint8_t b1) {
+  b0 |= parity16(((uint16_t)b0 << 8) | b1);
+  CS_LOW();
+  spiXfer(b0);
+  uint8_t r = spiXfer(b1);
+  CS_HIGH();
+  return r;
+}
+
+static void    tussWrite(uint8_t addr, uint8_t v) { tussXfer((addr & 0x3F) << 1, v); }
+static uint8_t tussRead(uint8_t addr)             { return tussXfer(0x80 | ((addr & 0x3F) << 1), 0); }
+
+static void sendReg(uint8_t addr) {
+  uint8_t v = tussRead(addr);
+  txBegin(PKT_REG, 2);
+  txByte(addr);
+  txByte(v);
+  txEnd();
+}
+
+static void applyTuss() {
+  tussWrite(0x10, S.bpfReg);         // BPF_CONFIG_1: band-pass centre frequency
+  tussWrite(0x13, S.lnaGain & 0x03); // DEV_CTRL_2: LNA gain
+  tussWrite(0x16, S.vdrvReg);        // VDRV_CTRL
+  tussWrite(0x17, S.tussThreshold);  // ECHO_INT_CONFIG: threshold comparator on OUT_4
+  tussWrite(0x1A, S.burstPulses);    // BURST_PULSE: pulses per burst
+}
+
+static void applyDrive() {
+  burstTop = (uint16_t)((F_CPU / 2UL) / S.driveFreq - 1);
+}
+
+// =====================================================================
+// Transducer burst (Timer1 toggles OC1A = D9 = IO2)
+// =====================================================================
+static inline void stopTransducer() {
+  TCCR1B = 0;
+  TCCR1A = 0;
+  TIMSK1 = 0;
+}
+
+static void startTransducerBurst() {
+  togglesLeft = S.burstPulses * 2;
+  TCCR1B = 0;
+  TCNT1  = 0;
+  OCR1A  = burstTop;
+  TCCR1A = _BV(COM1A0);              // toggle OC1A on compare match
+  TIFR1  = _BV(OCF1A);
+  TIMSK1 = _BV(OCIE1A);
+  TCCR1B = _BV(WGM12) | _BV(CS10);   // CTC, no prescaler -> start
+}
+
+ISR(TIMER1_COMPA_vect) {
+  if (--togglesLeft == 0) stopTransducer();
+}
+
+// OUT_4 comparator, rising edge
+ISR(INT0_vect) {
+  if (!detectedDepth) {
+    depthDetectSample = sampleIndex;
+    detectedDepth = 1;
+  }
+}
+
+// =====================================================================
+// Settings: get / set with validation, EEPROM
+// =====================================================================
+static uint32_t getParam(const Settings &s, uint8_t id) {
+  switch (id) {
+    case P_NUM_SAMPLES:    return s.numSamples;
+    case P_BLINDZONE:      return s.blindzone;
+    case P_DEPTH_MODE:     return s.depthMode;
+    case P_SW_THRESHOLD:   return s.swThreshold;
+    case P_TUSS_THRESHOLD: return s.tussThreshold;
+    case P_BPF:            return s.bpfReg;
+    case P_LNA_GAIN:       return s.lnaGain;
+    case P_DRIVE_FREQ:     return s.driveFreq;
+    case P_BURST_PULSES:   return s.burstPulses;
+    case P_ADC_PRESCALER:  return s.adcPrescaler;
+    case P_PING_INTERVAL:  return s.pingIntervalMs;
+    case P_STREAMING:      return s.streaming;
+    case P_VDRV:           return s.vdrvReg;
+  }
+  return 0;
+}
+
+// Returns nullptr on success, or an error message in flash.
+static PGM_P setParam(uint8_t id, uint32_t v) {
+  switch (id) {
+    case P_NUM_SAMPLES:
+      if (v < MIN_SAMPLES || v > MAX_SAMPLES) return PSTR("ERR num_samples out of range");
+      S.numSamples = v;
+      if (S.blindzone >= v) S.blindzone = v - 1;
+      return nullptr;
+    case P_BLINDZONE:
+      if (v >= S.numSamples) return PSTR("ERR blindzone must be < num_samples");
+      S.blindzone = v;
+      return nullptr;
+    case P_DEPTH_MODE:
+      if (v > DEPTH_MODE_SW) return PSTR("ERR unknown depth mode");
+      S.depthMode = v;
+      return nullptr;
+    case P_SW_THRESHOLD:
+      if (v > 255) return PSTR("ERR sw_threshold must be 0-255");
+      S.swThreshold = v;
+      return nullptr;
+    case P_TUSS_THRESHOLD:
+      if (v > 255) return PSTR("ERR tuss_threshold must be 0-255");
+      S.tussThreshold = v;
+      return nullptr;
+    case P_BPF:
+      if (v > 255) return PSTR("ERR bpf must be 0-255");
+      S.bpfReg = v;
+      return nullptr;
+    case P_LNA_GAIN:
+      if (v > 3) return PSTR("ERR lna_gain must be 0-3");
+      S.lnaGain = v;
+      return nullptr;
+    case P_DRIVE_FREQ:
+      if (v < MIN_DRIVE_FREQ || v > MAX_DRIVE_FREQ) return PSTR("ERR drive_freq out of range");
+      S.driveFreq = v;
+      applyDrive();
+      return nullptr;
+    case P_BURST_PULSES:
+      if (v < 1 || v > MAX_BURST_PULSES) return PSTR("ERR burst_pulses out of range");
+      S.burstPulses = v;
+      return nullptr;
+    case P_ADC_PRESCALER:
+      if (v != 16 && v != 32 && v != 64 && v != 128) return PSTR("ERR adc_prescaler must be 16/32/64/128");
+      S.adcPrescaler = v;
+      return nullptr;
+    case P_PING_INTERVAL:
+      if (v > MAX_PING_INTERVAL_MS) return PSTR("ERR ping_interval out of range");
+      S.pingIntervalMs = v;
+      return nullptr;
+    case P_STREAMING:
+      if (v > 1) return PSTR("ERR streaming must be 0/1");
+      S.streaming = v;
+      return nullptr;
+    case P_VDRV:
+      if (v > 255) return PSTR("ERR vdrv must be 0-255");
+      S.vdrvReg = v;
+      return nullptr;
+  }
+  return PSTR("ERR unknown parameter");
+}
+
+static bool isTussParam(uint8_t id) {
+  return id == P_TUSS_THRESHOLD || id == P_BPF || id == P_LNA_GAIN ||
+         id == P_VDRV || id == P_BURST_PULSES;
+}
+
+static uint8_t xorBytes(const uint8_t *p, uint8_t n) {
+  uint8_t c = 0x5A;
+  while (n--) c ^= *p++;
+  return c;
+}
+
+static void loadDefaults() {
+  memcpy_P(&S, &DEFAULTS, sizeof(Settings));
+  applyDrive();
+}
+
+static bool loadSettings() {
+  loadDefaults();
+  Stored st;
+  eeprom_read_block(&st, &eeStored, sizeof(st));
+  if (st.magic != EE_MAGIC || st.version != PROTO_VERSION ||
+      st.chk != xorBytes((const uint8_t *)&st.s, sizeof(Settings))) return false;
+  // Copy through setParam so a corrupt or out-of-range value can't get in.
+  for (uint8_t id = 0; id < P_COUNT; id++) setParam(id, getParam(st.s, id));
+  return true;
+}
+
+static void saveSettings() {
+  Stored st;
+  st.magic = EE_MAGIC;
+  st.version = PROTO_VERSION;
+  st.s = S;
+  st.chk = xorBytes((const uint8_t *)&st.s, sizeof(Settings));
+  eeprom_update_block(&st, &eeStored, sizeof(st));
+}
+
+// =====================================================================
+// Command handling (runs only between pings)
+// =====================================================================
+static void handleCommand(uint8_t type, const uint8_t *p, uint8_t len) {
+  switch (type) {
+    case CMD_GET_SETTINGS:
+      sendSettings();
+      break;
+
+    case CMD_SET_PARAM: {
+      if (len != 5) { sendTextP(PSTR("ERR bad SET_PARAM length")); sendSettings(); break; }
+      uint32_t v = (uint32_t)p[1] | ((uint32_t)p[2] << 8) | ((uint32_t)p[3] << 16) | ((uint32_t)p[4] << 24);
+      PGM_P err = setParam(p[0], v);
+      if (err) sendTextP(err);
+      else if (isTussParam(p[0])) applyTuss();
+      sendSettings();
+      break;
+    }
+
+    case CMD_SAVE:
+      saveSettings();
+      sendTextP(PSTR("Settings saved to EEPROM"));
+      break;
+
+    case CMD_DEFAULTS:
+      loadDefaults();
+      applyTuss();
+      sendSettings();
+      break;
+
+    case CMD_PING_ONCE:
+      singleShot = 1;
+      break;
+
+    case CMD_TUSS_WRITE:
+      if (len != 2) { sendTextP(PSTR("ERR bad TUSS_WRITE length")); break; }
+      tussWrite(p[0], p[1]);
+      sendReg(p[0]);
+      break;
+
+    case CMD_TUSS_READ:
+      if (len != 1) { sendTextP(PSTR("ERR bad TUSS_READ length")); break; }
+      sendReg(p[0]);
+      break;
+
+    default:
+      sendTextP(PSTR("ERR unknown command"));
+  }
+}
+
+static void processCommands() {
+  static uint8_t state, type, pos, chk;
+  static uint16_t len;
+  static uint8_t payload[MAX_CMD_PAYLOAD];
+
+  while (rxTail != rxHead) {
+    uint8_t b = rxBuf[rxTail];
+    rxTail = (rxTail + 1) & (RX_BUF_SIZE - 1);
+
+    switch (state) {
+      case 0: if (b == SYNC1) state = 1; break;
+      case 1: state = (b == SYNC2) ? 2 : (b == SYNC1 ? 1 : 0); break;
+      case 2: type = b; chk = b; state = 3; break;
+      case 3: len = b; chk ^= b; state = 4; break;
+      case 4:
+        len |= (uint16_t)b << 8;
+        chk ^= b;
+        pos = 0;
+        state = (len > MAX_CMD_PAYLOAD) ? 0 : (len ? 5 : 6);
+        break;
+      case 5:
+        payload[pos++] = b;
+        chk ^= b;
+        if (pos >= len) state = 6;
+        break;
+      case 6:
+        state = 0;
+        if (b == chk) handleCommand(type, payload, len);
+        else sendTextP(PSTR("ERR command checksum"));
+        break;
+    }
+  }
+}
+
+// =====================================================================
+// One ping: burst, stream samples, report depth
+// =====================================================================
+static uint8_t adcPrescalerBits(uint8_t div) {
+  switch (div) {
+    case 32:  return _BV(ADPS2) | _BV(ADPS0);
+    case 64:  return _BV(ADPS2) | _BV(ADPS1);
+    case 128: return _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+    default:  return _BV(ADPS2);                         // 16
+  }
+}
+
+static void ping() {
+  const uint16_t n  = S.numSamples;
+  const uint16_t bz = S.blindzone;
+  const uint8_t  thr = S.swThreshold;
+  uint8_t  maxV = 0;
+  uint16_t maxI = DEPTH_NONE;
+  uint16_t swI  = DEPTH_NONE;
+
+  // free-running ADC at the selected rate (writing ADIF = 1 clears the flag)
+  ADCSRA = _BV(ADEN) | _BV(ADSC) | _BV(ADATE) | _BV(ADIF) | adcPrescalerBits(S.adcPrescaler);
+
+  txBegin(PKT_ECHO, n + ECHO_TRAILER_SIZE);
+  uint8_t cs = txChk;
+
+  detectedDepth = 1;                   // ignore OUT_4 edges until the blind zone ends
+  depthDetectSample = DEPTH_NONE;
+
+  tussWrite(0x1B, 0x01);               // start time-of-flight
+  startTransducerBurst();
+  ADCSRA |= _BV(ADIF);                 // discard stale conversion
+
+  for (uint16_t i = 0; i < n; i++) {
+    while (!(ADCSRA & _BV(ADIF)));     // hardware-timed sample period
+    ADCSRA |= _BV(ADIF);
+    uint8_t v = ADCH;
+    uartPut(v);                        // 10 us per byte at 1 Mbaud < 13 us per sample
+    cs ^= v;
+
+    cli(); sampleIndex = i; sei();     // atomic for INT0
+    if (i >= bz) {
+      if (i == bz) detectedDepth = 0;  // arm OUT_4 detection
+      if (v > maxV) { maxV = v; maxI = i; }
+      if (swI == DEPTH_NONE && v >= thr) swI = i;
+    }
+  }
+
+  tussWrite(0x1B, 0x00);               // stop time-of-flight
+  stopTransducer();                    // safety, normally already stopped
+
+  uint16_t depth;
+  switch (S.depthMode) {
+    case DEPTH_MODE_MAX: depth = maxI; break;
+    case DEPTH_MODE_SW:  depth = swI;  break;
+    default:
+      cli(); depth = depthDetectSample; sei();
+  }
+
+  txChk = cs;
+  tx16(depth);
+  tx16((uint16_t)TEMP_NONE);           // no temperature sensor on this board yet
+  tx16(VDRV_NONE);                     // no VDRV measurement on this board yet
+  tx16(pingSeq++);
+  txByte(S.adcPrescaler);
+  txEnd();
+}
+
+// =====================================================================
+// setup / loop
+// =====================================================================
+void setup() {
+  TIMSK0 = 0;                          // no millis() interrupt: removes sampling jitter
+
+  uartInit();
+  spiInit();
+
+  DDRB  |= _BV(PB0) | _BV(PB1);        // IO1, IO2 outputs
+  PORTB |= _BV(PB0);                   // IO1 high
+  PORTB &= ~_BV(PB1);                  // IO2 idle low
+
+  DDRD  &= ~_BV(PD2);                  // OUT_4 input with pull-up
+  PORTD |= _BV(PD2);
+  EICRA  = _BV(ISC01) | _BV(ISC00);    // INT0 on rising edge
+  EIFR   = _BV(INTF0);
+  EIMSK  = _BV(INT0);
+
+  // ADC0, AVcc reference, left-adjusted (8-bit result in ADCH)
+  ADMUX  = _BV(REFS0) | _BV(ADLAR);
+  ADCSRB = 0;
+  DIDR0  = _BV(ADC0D);
+
+  bool fromEeprom = loadSettings();
+  applyTuss();
+
+  sei();
+  sendTextP(PSTR("Open Echo firmware " FW_VERSION));
+  if (!fromEeprom) sendTextP(PSTR("Using default settings (nothing saved in EEPROM)"));
+  sendSettings();
+}
+
+void loop() {
+  processCommands();
+
+  if (S.streaming || singleShot) {
+    singleShot = 0;
+    ping();
+  }
+
+  // pause between pings, still answering commands
+  for (uint16_t ms = S.pingIntervalMs; ms; ms--) {
+    _delay_ms(1);
+    processCommands();
+    if (singleShot) break;
+  }
+}
