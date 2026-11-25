@@ -90,9 +90,19 @@ F_CPU = 16_000_000
 DEPTH_MODES = [(0, "TUSS threshold (OUT4)"), (1, "Strongest echo"), (2, "Software threshold")]
 
 
+MAX_DRIVE_FREQ = 1_000_000
+ISR_BURST_MAX_FREQ = 100_000  # above this the firmware sends the burst with interrupts off
+
+
 def sample_period(prescaler: int) -> float:
     """Seconds per sample for a given ADC prescaler (13 ADC clocks per conversion)."""
     return 13 * prescaler / F_CPU
+
+
+def actual_drive_freq(requested_hz: int) -> float:
+    """Frequency Timer1 really produces (same rounding as applyDrive() in the firmware)."""
+    period = (F_CPU // 2 + requested_hz // 2) // requested_hz
+    return F_CPU / 2 / period
 
 
 def xor8(data: bytes) -> int:
@@ -220,13 +230,14 @@ class DeviceLink(QThread):
     message = pyqtSignal(str)
     link_state = pyqtSignal(bool, str)
 
-    REPLY_TIMEOUT = 1.5  # s; replies come after the current ping (<= ~0.3 s)
+    MAX_ATTEMPTS = 3  # a command can lose bytes if it arrives during an interrupts-off burst
 
     def __init__(self):
         super().__init__()
         self._running = True
         self._commands = queue.Queue()
-        self._pending_since = None
+        self._pending = None  # (packet, sent_at, attempts) of the command awaiting its reply
+        self._device = None   # last settings seen, to size the reply timeout
         self._ready_at = 0.0
         self._rec_lock = threading.Lock()
         self._recorder = None
@@ -270,23 +281,34 @@ class DeviceLink(QThread):
     def _write(self, data: bytes) -> bool:
         raise NotImplementedError
 
+    def _reply_timeout(self) -> float:
+        """The device answers after the ping in progress, so allow one full ping + margin."""
+        s = self._device
+        ping = s["num_samples"] * sample_period(s["adc_prescaler"]) if s else 2.1  # 2.1 s = longest ping
+        return ping + 0.5
+
     def _service_commands(self):
-        """Send queued commands one at a time; wait for the reply before the next one,
-        so the device's small receive buffer can never overflow."""
+        """Send queued commands one at a time and wait for the reply before the next one,
+        so the device's small receive buffer can never overflow. Retries lost commands."""
         now = time.monotonic()
         if now < self._ready_at:
             return
-        if self._pending_since is not None:
-            if now - self._pending_since < self.REPLY_TIMEOUT:
+        if self._pending is not None:
+            pkt, sent_at, attempts = self._pending
+            if now - sent_at < self._reply_timeout():
                 return
-            self.message.emit("No reply from device (command timed out)")
-            self._pending_since = None
+            if attempts < self.MAX_ATTEMPTS:
+                self._write(pkt)
+                self._pending = (pkt, now, attempts + 1)
+                return
+            self.message.emit("No reply from device (command dropped after retries)")
+            self._pending = None
         try:
             pkt, expect_reply = self._commands.get_nowait()
         except queue.Empty:
             return
         if self._write(pkt) and expect_reply:
-            self._pending_since = now
+            self._pending = (pkt, now, 1)
 
     def _feed(self, data: bytes):
         for ptype, payload, raw in self.parser.feed(data):
@@ -299,7 +321,7 @@ class DeviceLink(QThread):
                     self.echo_received.emit(frame)
                 continue
 
-            self._pending_since = None  # any non-echo packet answers the pending command
+            self._pending = None  # any non-echo packet answers the pending command
             if ptype == PKT_SETTINGS:
                 s = decode_settings(payload)
                 if s is None:
@@ -308,6 +330,7 @@ class DeviceLink(QThread):
                     self.message.emit(f"Firmware speaks protocol v{s['proto']}, interface expects v{PROTO_VERSION}")
                 else:
                     self.got_settings = True
+                    self._device = s
                     self.settings_received.emit(s)
             elif ptype == PKT_TEXT:
                 self.message.emit("Device: " + payload.decode("ascii", "replace"))
@@ -512,7 +535,9 @@ PARAM_SPECS = [
      [(16, "13 µs (finest)"), (32, "26 µs"), (64, "52 µs"), (128, "104 µs (longest range)")],
      "Time between samples. Longer = more range for the same number of samples."),
     ("ping_interval", "Pause between pings (ms)", "int", (0, 5000), "Idle time after each ping."),
-    ("drive_freq", "Drive frequency (Hz)", "int", (20000, 100000), "Transducer burst frequency."),
+    ("drive_freq", "Drive frequency (Hz)", "int", (20000, MAX_DRIVE_FREQ),
+     "Transducer burst frequency. The timer rounds to the nearest achievable value "
+     "(shown below the form). Above 100 kHz the burst is sent with sampling paused for its duration."),
     ("burst_pulses", "Burst pulses", "int", (1, 63), "Pulses per burst. More = stronger echo, longer ringing."),
     ("bpf_reg", "Band-pass filter", "choice", BPF_PRESETS,
      "TUSS4470 band-pass centre frequency (register 0x10). Should match the drive frequency."),
@@ -592,6 +617,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.n_samples = 0
         self.sample_time = sample_period(16)
         self.history: Optional[np.ndarray] = None
+        self.filled = 0
         self.latest: Optional[EchoFrame] = None
         self.depth_m: Optional[float] = None
         self.depth_window = deque(maxlen=1)
@@ -683,7 +709,9 @@ class MainWindow(QtWidgets.QMainWindow):
         conn = QtWidgets.QGroupBox("Connection")
         g = QtWidgets.QGridLayout(conn)
         self.port_combo = QtWidgets.QComboBox()
-        self.port_combo.setMinimumWidth(160)
+        self.port_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.port_combo.setMinimumContentsLength(8)
+        self.port_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
         g.addWidget(QtWidgets.QLabel("Serial"), 0, 0)
         g.addWidget(self.port_combo, 0, 1)
         g.addWidget(QtWidgets.QPushButton("↻", clicked=self._refresh_ports, maximumWidth=32), 0, 2)
@@ -759,6 +787,7 @@ class MainWindow(QtWidgets.QMainWindow):
         v.addWidget(self.log_view, 1)
 
         scroll = QtWidgets.QScrollArea(widgetResizable=True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         scroll.setWidget(page)
         return scroll
 
@@ -794,6 +823,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow("Contrast", self.levels_combo)
 
         self.smoothing = QtWidgets.QSpinBox(minimum=1, maximum=25, value=1, suffix=" pings")
+        self.smoothing.setSpecialValueText("off")
         self.smoothing.setToolTip("Median filter over the last N valid depth readings (1 = off)")
         self.smoothing.valueChanged.connect(lambda n: setattr(self, "depth_window", deque(self.depth_window, maxlen=n)))
         f.addRow("Depth smoothing", self.smoothing)
@@ -954,9 +984,15 @@ class MainWindow(QtWidgets.QMainWindow):
         bz = widget_value(bz_w)
         ping_ms = n * t * 1000
         interval = widget_value(self.param_widgets["ping_interval"])
+        f_req = widget_value(self.param_widgets["drive_freq"])
+        f_act = actual_drive_freq(f_req)
+        pulses = widget_value(self.param_widgets["burst_pulses"])
+        burst_us = pulses / f_act * 1e6
+        mode = "sampling paused during burst" if f_req > ISR_BURST_MAX_FREQ else "sampling continues during burst"
         self.range_info.setText(
             f"Range 0 – {n * mps:.1f} m · blind zone {bz * mps:.2f} m · "
-            f"{mps * 100:.2f} cm/sample · ping {ping_ms:.1f} ms (≈{1000 / (ping_ms + interval + 1):.0f} pings/s)")
+            f"{mps * 100:.2f} cm/sample · ping {ping_ms:.1f} ms (≈{1000 / (ping_ms + interval + 1):.0f} pings/s)\n"
+            f"Drive {f_act / 1000:.3f} kHz actual · burst {burst_us:.0f} µs ({mode})")
         # highlight fields that differ from the device
         dev = self.device_settings
         for name, w in self.param_widgets.items():
@@ -999,6 +1035,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ------------------------------------------------------------ data
     def _clear_history(self, *_):
         self.history = None
+        self.filled = 0
+        self.img.clear()
         self.dirty = True
 
     def _set_paused(self, paused: bool):
@@ -1013,9 +1051,6 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.n_samples:
             return
         mps = self.sample_time * self.sound_speed.value() / 2
-        tr = QtGui.QTransform()
-        tr.scale(1.0, mps)
-        self.img.setTransform(tr)
         rows = self.history.shape[0] if self.history is not None else self.history_rows.value()
         self.waterfall.setXRange(0, rows, padding=0)
         self.waterfall.setYRange(0, self.n_samples * mps, padding=0)
@@ -1036,6 +1071,7 @@ class MainWindow(QtWidgets.QMainWindow):
         geometry = n != self.n_samples or f.sample_time != self.sample_time
         if self.history is None or self.history.shape != (rows, n):
             self.history = np.zeros((rows, n), dtype=np.uint8)
+            self.filled = 0
             geometry = True
         self.n_samples, self.sample_time = n, f.sample_time
         if geometry:
@@ -1044,6 +1080,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.paused:
             self.history[:-1] = self.history[1:]
             self.history[-1] = f.samples
+            self.filled = min(self.filled + 1, rows)
             self.latest = f
             self.dirty = True
 
@@ -1060,10 +1097,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.nmea.send_depth(self.depth_m)
 
     def _redraw(self):
-        if not self.dirty or self.history is None:
+        if not self.dirty or self.history is None or not self.filled:
             return
         self.dirty = False
-        h = self.history
+        # only draw the pings received so far, right-aligned (newest on the right)
+        h = self.history[-self.filled:]
+        tr = QtGui.QTransform()
+        tr.translate(self.history.shape[0] - self.filled, 0)
+        tr.scale(1.0, self.sample_time * self.sound_speed.value() / 2)
+        self.img.setTransform(tr)
         if self.levels_combo.currentIndex() == 0:
             sub = h[::4] if h.shape[0] > 40 else h
             m, s = float(sub.mean()), float(sub.std())

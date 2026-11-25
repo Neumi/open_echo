@@ -35,6 +35,8 @@ static_assert(F_CPU / 8UL / (UBRR_VALUE + 1) == UART_BAUD, "UART_BAUD is not exa
 static_assert(UART_BAUD >= 800000UL, "UART_BAUD too slow to stream one byte per 13 us sample");
 static_assert(MAX_SAMPLES <= 65000U, "MAX_SAMPLES must fit in 16 bits");
 static_assert(DEFAULT_BLINDZONE < DEFAULT_NUM_SAMPLES, "blind zone must be inside the ping");
+static_assert(MAX_DRIVE_FREQ <= F_CPU / 16, "Timer1 needs at least 8 cycles per half-wave");
+static_assert(F_CPU / 2 / MIN_DRIVE_FREQ <= 65535UL, "MIN_DRIVE_FREQ too low for Timer1");
 
 #define CS_LOW()  (PORTB &= ~_BV(PB2))
 #define CS_HIGH() (PORTB |= _BV(PB2))
@@ -66,6 +68,8 @@ static const Settings DEFAULTS PROGMEM = {
 
 static Settings S;            // active settings
 static uint16_t burstTop;     // Timer1 compare value for the drive frequency
+static uint16_t burstLoops;   // interrupts-off burst: delay loop iterations
+static uint16_t burstCycles;  // interrupts-off burst: CPU cycles from timer start to stop
 
 #define EE_MAGIC 0x4F45       // "OE"
 struct __attribute__((packed)) Stored {
@@ -194,8 +198,20 @@ static void applyTuss() {
   tussWrite(0x1A, S.burstPulses);    // BURST_PULSE: pulses per burst
 }
 
+// Recompute burst timing. Called whenever drive frequency or pulse count change.
 static void applyDrive() {
-  burstTop = (uint16_t)((F_CPU / 2UL) / S.driveFreq - 1);
+  // CPU cycles per half-wave (one OC1A toggle), rounded to the nearest achievable
+  // frequency. Actual frequency = F_CPU / (2 * period).
+  uint16_t period = (uint16_t)((F_CPU / 2UL + S.driveFreq / 2) / S.driveFreq);
+  burstTop = period - 1;
+
+  // Interrupts-off burst (burstSync): the timer is stopped 4*loops+1 cycles after
+  // it starts. Aim halfway between toggle 2N (last edge we want) and 2N+1.
+  uint32_t target = 2UL * S.burstPulses * period + period / 2;
+  uint16_t loops = (uint16_t)((target + 1) / 4);
+  if (!loops) loops = 1;
+  burstLoops  = loops;
+  burstCycles = 4 * loops + 1;
 }
 
 // =====================================================================
@@ -207,10 +223,20 @@ static inline void stopTransducer() {
   TIMSK1 = 0;
 }
 
-static void startTransducerBurst() {
-  togglesLeft = S.burstPulses * 2;
+// Stop Timer1 and force the OC1A output latch low, so every burst starts
+// from the same level even if a previous one ended on an odd edge.
+static void resetBurstOutput() {
   TCCR1B = 0;
+  TIMSK1 = 0;
   TCNT1  = 0;
+  TCCR1A = _BV(COM1A1);              // normal mode, "clear OC1A on match"...
+  TCCR1C = _BV(FOC1A);               // ...forced now -> OC1A = 0
+}
+
+// <= ISR_BURST_MAX_FREQ: count edges in an interrupt, sampling keeps running.
+static void startTransducerBurst() {
+  resetBurstOutput();
+  togglesLeft = S.burstPulses * 2;
   OCR1A  = burstTop;
   TCCR1A = _BV(COM1A0);              // toggle OC1A on compare match
   TIFR1  = _BV(OCF1A);
@@ -220,6 +246,29 @@ static void startTransducerBurst() {
 
 ISR(TIMER1_COMPA_vect) {
   if (--togglesLeft == 0) stopTransducer();
+}
+
+// > ISR_BURST_MAX_FREQ: edges come too fast for an interrupt (1 MHz = every
+// 8 cycles), so start the timer, wait an exact number of CPU cycles with
+// interrupts off, and stop it between the last wanted edge and the next one.
+static void burstSync() {
+  resetBurstOutput();
+  OCR1A  = burstTop;
+  TCCR1A = _BV(COM1A0);              // toggle OC1A on compare match
+  uint16_t loops = burstLoops;
+  const uint8_t start = _BV(WGM12) | _BV(CS10);
+  uint8_t sreg = SREG;
+  cli();
+  asm volatile(
+    "sts %[ctl], %[start]      \n\t"   // timer starts            (2 cycles)
+    "1: sbiw %A[n], 1          \n\t"   // loop: 4 cycles/iteration,
+    "brne 1b                   \n\t"   //       3 on the last one
+    "sts %[ctl], __zero_reg__  \n\t"   // timer stops: 4*loops+1 cycles after start
+    : [n] "+w" (loops)
+    : [ctl] "n" (_SFR_MEM_ADDR(TCCR1B)), [start] "r" (start)
+    : "memory");
+  SREG = sreg;
+  TCCR1A = 0;                        // pin back to PORTB (low)
 }
 
 // OUT_4 comparator, rising edge
@@ -292,6 +341,7 @@ static PGM_P setParam(uint8_t id, uint32_t v) {
     case P_BURST_PULSES:
       if (v < 1 || v > MAX_BURST_PULSES) return PSTR("ERR burst_pulses out of range");
       S.burstPulses = v;
+      applyDrive();
       return nullptr;
     case P_ADC_PRESCALER:
       if (v != 16 && v != 32 && v != 64 && v != 128) return PSTR("ERR adc_prescaler must be 16/32/64/128");
@@ -462,11 +512,23 @@ static void ping() {
   detectedDepth = 1;                   // ignore OUT_4 edges until the blind zone ends
   depthDetectSample = DEPTH_NONE;
 
+  uint16_t i = 0;
   tussWrite(0x1B, 0x01);               // start time-of-flight
-  startTransducerBurst();
+  if (S.driveFreq > ISR_BURST_MAX_FREQ) {
+    // Sampling pauses during the interrupts-off burst. Send a placeholder (0xFF,
+    // "transmitting") for every sample period it took, so all later samples keep
+    // their correct time and the depth stays right.
+    burstSync();
+    uint16_t fill = burstCycles / (13u * S.adcPrescaler);
+    if (fill > n) fill = n;
+    for (; i < fill; i++) { uartPut(0xFF); cs ^= 0xFF; }
+    if (bz < i) detectedDepth = 0;     // blind zone already over
+  } else {
+    startTransducerBurst();
+  }
   ADCSRA |= _BV(ADIF);                 // discard stale conversion
 
-  for (uint16_t i = 0; i < n; i++) {
+  for (; i < n; i++) {
     while (!(ADCSRA & _BV(ADIF)));     // hardware-timed sample period
     ADCSRA |= _BV(ADIF);
     uint8_t v = ADCH;

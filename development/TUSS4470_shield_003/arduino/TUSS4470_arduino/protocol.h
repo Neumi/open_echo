@@ -1,7 +1,7 @@
 #pragma once
 // =====================================================================
 // Open Echo serial protocol, version 2
-// Mirrored in open_echo_interface.py -- keep both in sync.
+// Mirrored in echo_interface.py -- keep both in sync.
 // =====================================================================
 //
 // Every packet, in both directions:

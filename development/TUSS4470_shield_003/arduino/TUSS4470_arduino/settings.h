@@ -18,7 +18,11 @@
 #define MIN_SAMPLES          100
 #define MAX_SAMPLES          20000    // 260 ms at 13 us/sample (~190 m in water)
 #define MIN_DRIVE_FREQ       20000UL
-#define MAX_DRIVE_FREQ       100000UL // above this the R3 can't count burst pulses reliably
+#define MAX_DRIVE_FREQ       1000000UL
+// Up to this frequency the burst pulses are counted by an interrupt while
+// sampling continues. Above it, the burst is timed by cycle-counting with
+// interrupts off (exact pulse count, sampling pauses for the burst only).
+#define ISR_BURST_MAX_FREQ   100000UL
 #define MAX_BURST_PULSES     63
 #define MAX_PING_INTERVAL_MS 5000
 
