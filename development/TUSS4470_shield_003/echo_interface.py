@@ -10,7 +10,7 @@ Talks the binary protocol described in open_echo_firmware/protocol.h over
 Run:
     python open_echo_interface.py [--fullscreen]
 
-Keys:  Q = quit   C = connect/disconnect serial   Space = start/stop pinging
+Keys:  Space = start/stop pinging   R = record   F11 = full screen   Q = quit
 """
 import argparse
 import os
@@ -238,7 +238,6 @@ class DeviceLink(QThread):
         self._commands = queue.Queue()
         self._pending = None  # (packet, sent_at, attempts) of the command awaiting its reply
         self._device = None   # last settings seen, to size the reply timeout
-        self._ready_at = 0.0
         self._rec_lock = threading.Lock()
         self._recorder = None
         self.parser = PacketParser()
@@ -291,8 +290,6 @@ class DeviceLink(QThread):
         """Send queued commands one at a time and wait for the reply before the next one,
         so the device's small receive buffer can never overflow. Retries lost commands."""
         now = time.monotonic()
-        if now < self._ready_at:
-            return
         if self._pending is not None:
             pkt, sent_at, attempts = self._pending
             if now - sent_at < self._reply_timeout():
@@ -355,27 +352,30 @@ class SerialLink(DeviceLink):
 
     def run(self):
         try:
-            self._ser = serial.Serial(self.port, self.baud, timeout=0.02)
-        except (serial.SerialException, OSError) as e:
-            self.link_state.emit(False, f"Serial error: {e}")
+            ser = serial.Serial()
+            ser.port, ser.baudrate, ser.timeout = self.port, self.baud, 0.02
+            # Keep DTR/RTS inactive: on most systems this stops the Uno from rebooting
+            # when the port opens, so data starts immediately instead of after ~2 s.
+            ser.dtr = False
+            ser.rts = False
+            ser.open()
+            self._ser = ser
+        except (serial.SerialException, OSError, ValueError) as e:
+            self.link_state.emit(False, f"Could not open {self.port}: {e}")
             return
-        self.link_state.emit(True, f"{self.port} @ {self.baud} baud")
-        # Opening the port resets the Uno; hold commands until the bootloader is done.
-        self._ready_at = time.monotonic() + 2.0
-        ask_settings_at = self._ready_at
+        self.link_state.emit(True, f"{os.path.basename(self.port)} @ {self.baud // 1000} kbaud")
+        # Ask right away. If the board did reboot, its boot message answers instead,
+        # and the reply-timeout retry covers the bootloader window.
+        self.request_settings()
         try:
             while self._running:
                 waiting = self._ser.in_waiting
                 data = self._ser.read(waiting if waiting else 1)
                 if data:
                     self._feed(data)
-                if ask_settings_at and time.monotonic() >= ask_settings_at:
-                    ask_settings_at = None
-                    if not self.got_settings:
-                        self.request_settings()
                 self._service_commands()
-        except (serial.SerialException, OSError) as e:
-            self.message.emit(f"Serial error: {e}")
+        except (serial.SerialException, OSError):
+            self.message.emit("Serial connection lost (unplugged?)")
         finally:
             self._ser.close()
             self.link_state.emit(False, "Disconnected")
@@ -521,43 +521,77 @@ def get_local_ip() -> str:
 
 
 # =============================================================================
-# Device settings form
+# Serial port discovery
+# =============================================================================
+# USB vendor ids of Arduinos and common USB-serial chips (Arduino, CH340, FTDI, CP210x, Adafruit)
+LIKELY_VIDS = {0x2341, 0x2A03, 0x1A86, 0x0403, 0x10C4, 0x239A}
+
+
+def list_serial_ports():
+    """[(device, label, likely_arduino)], likely Arduinos first."""
+    out = []
+    for p in serial.tools.list_ports.comports():
+        dev = p.device
+        low = dev.lower()
+        if dev.startswith("/dev/tty.") or "bluetooth" in low or "debug-console" in low:
+            continue  # macOS: use /dev/cu.*, skip built-in junk ports
+        likely = p.vid in LIKELY_VIDS or any(k in low for k in ("usbserial", "usbmodem", "wchusbserial", "ttyusb", "ttyacm"))
+        label = os.path.basename(dev) + ("  (USB serial)" if likely else "")
+        out.append((dev, label, likely))
+    out.sort(key=lambda t: (not t[2], t[0]))
+    return out
+
+
+# =============================================================================
+# Settings definitions
 # =============================================================================
 BPF_PRESETS = [(0x00, "40 kHz"), (0x09, "68 kHz"), (0x10, "100 kHz"), (0x18, "151 kHz"), (0x1E, "200 kHz")]
+BPF_FREQ = {0x00: 40000, 0x09: 68000, 0x10: 100000, 0x18: 151000, 0x1E: 200000}
+# ECHO_INT_CONFIG (0x17): bit 4 = comparator on, bits 3..0 = level; 0.4 V + 0.04 V/step (VOUT_SCALE_SEL = 0)
+TUSS_THRESHOLDS = [(0x10 | lvl, f"{0.4 + 0.04 * lvl:.2f} V") for lvl in range(16)] + [(0x00, "Off")]
 
-# name, label, kind, range/options, tooltip
-PARAM_SPECS = [
-    ("num_samples", "Samples per ping", "int", (100, MAX_SAMPLES),
-     "Number of samples per ping. More samples = more range (and a lower ping rate)."),
-    ("blindzone", "Blind zone (samples)", "int", (0, MAX_SAMPLES - 1),
-     "Bottom detection ignores everything before this sample (transducer ringing)."),
-    ("adc_prescaler", "Sample period", "choice",
-     [(16, "13 µs (finest)"), (32, "26 µs"), (64, "52 µs"), (128, "104 µs (longest range)")],
-     "Time between samples. Longer = more range for the same number of samples."),
-    ("ping_interval", "Pause between pings (ms)", "int", (0, 5000), "Idle time after each ping."),
-    ("drive_freq", "Drive frequency (Hz)", "int", (20000, MAX_DRIVE_FREQ),
-     "Transducer burst frequency. The timer rounds to the nearest achievable value "
-     "(shown below the form). Above 100 kHz the burst is sent with sampling paused for its duration."),
-    ("burst_pulses", "Burst pulses", "int", (1, 63), "Pulses per burst. More = stronger echo, longer ringing."),
-    ("bpf_reg", "Band-pass filter", "choice", BPF_PRESETS,
-     "TUSS4470 band-pass centre frequency (register 0x10). Should match the drive frequency."),
-    ("lna_gain", "LNA gain", "choice", [(0, "15 V/V"), (1, "10 V/V"), (2, "20 V/V"), (3, "12.5 V/V")],
-     "TUSS4470 low-noise amplifier gain (register 0x13)."),
-    ("vdrv_reg", "VDRV_CTRL (0x16)", "hex", (0, 255), "Raw TUSS4470 VDRV_CTRL register, see datasheet."),
-    ("depth_mode", "Bottom detection", "choice", DEPTH_MODES,
-     "TUSS threshold: first OUT4 comparator edge after the blind zone.\n"
-     "Strongest echo: largest sample after the blind zone.\n"
-     "Software threshold: first sample >= software threshold after the blind zone."),
-    ("tuss_threshold", "TUSS threshold (0x17)", "hex", (0, 255),
-     "ECHO_INT_CONFIG register: bit 4 = comparator enable, bits 3..0 = threshold level."),
-    ("sw_threshold", "Software threshold", "int", (0, 255), "Used by the 'Software threshold' mode."),
+# name: (label, kind, range/options, suffix, tooltip)
+PARAMS = {
+    "num_samples": ("Samples per ping", "int", (100, MAX_SAMPLES), "",
+                    "More samples = more range, but fewer pings per second."),
+    "adc_prescaler": ("Sample period", "choice",
+                      [(16, "13 µs  (finest)"), (32, "26 µs"), (64, "52 µs"), (128, "104 µs  (longest range)")], "",
+                      "Time between samples. Longer = more range for the same number of samples."),
+    "blindzone": ("Blind zone", "int", (0, MAX_SAMPLES - 1), " samples",
+                  "Bottom detection ignores echoes before this sample (transducer ringing)."),
+    "ping_interval": ("Pause between pings", "int", (0, 5000), " ms", "Idle time after each ping."),
+    "drive_freq": ("Frequency", "int", (20000, MAX_DRIVE_FREQ), " Hz",
+                   "Transducer frequency. Rounded to the nearest value the timer can make (shown below)."),
+    "burst_pulses": ("Pulses per burst", "int", (1, 63), "",
+                     "More pulses = stronger echo, but longer ringing (bigger blind zone)."),
+    "bpf_reg": ("Band-pass filter", "choice", BPF_PRESETS, "",
+                "TUSS4470 receive filter (register 0x10). Should match the transducer frequency."),
+    "lna_gain": ("Amplifier gain", "choice", [(1, "10 V/V"), (3, "12.5 V/V"), (0, "15 V/V"), (2, "20 V/V")], "",
+                 "TUSS4470 low-noise amplifier gain (register 0x13)."),
+    "depth_mode": ("Method", "choice", DEPTH_MODES, "",
+                   "TUSS threshold: first comparator edge (OUT4) after the blind zone.\n"
+                   "Strongest echo: largest sample after the blind zone.\n"
+                   "Software threshold: first sample at or above the threshold after the blind zone."),
+    "tuss_threshold": ("Threshold", "choice", TUSS_THRESHOLDS, "",
+                       "TUSS4470 comparator level on the filtered signal (register 0x17)."),
+    "sw_threshold": ("Threshold", "int", (0, 255), "", "Sample value (0-255) that counts as the bottom."),
+    "vdrv_reg": ("VDRV_CTRL (0x16)", "hex", (0, 255), "", "Raw TUSS4470 register value, see datasheet."),
+}
+GROUPS = [
+    ("Range", ["num_samples", "adc_prescaler", "blindzone", "ping_interval"]),
+    ("Transmit", ["drive_freq", "burst_pulses"]),
+    ("Receive", ["bpf_reg", "lna_gain"]),
+    ("Bottom detection", ["depth_mode", "tuss_threshold", "sw_threshold"]),
 ]
+APPLY_ORDER = [n for n in PARAM_IDS if n in PARAMS]  # num_samples before blindzone
 
 
-def make_param_widget(kind, opts):
+def make_param_widget(kind, opts, suffix=""):
     if kind in ("int", "hex"):
         w = QtWidgets.QSpinBox()
         w.setRange(*opts)
+        w.setKeyboardTracking(False)  # apply when typing is finished, not on every digit
+        w.setSuffix(suffix)
         if kind == "hex":
             w.setDisplayIntegerBase(16)
             w.setPrefix("0x")
@@ -594,9 +628,25 @@ def make_lut(name: str) -> np.ndarray:
     return ge.getLookupTable(256, alpha=False)
 
 
-COLORMAPS = ["viridis", "plasma", "inferno", "magma", "thermal", "flame", "yellowy",
-             "bipolar", "spectrum", "cyclic", "greyclip", "grey"]
+COLORMAPS = ["cyclic", "viridis", "plasma", "inferno", "magma", "thermal", "flame", "yellowy",
+             "bipolar", "spectrum", "greyclip", "grey"]
 SOUND_PRESETS = [("Fresh water", 1481), ("Sea water", 1500), ("Air (20 °C)", 343)]
+M_TO_FT = 3.28084
+RECORD_DIR = os.path.join(os.path.expanduser("~"), "Documents", "OpenEcho")
+
+
+def group(title: str):
+    box = QtWidgets.QGroupBox(title)
+    form = QtWidgets.QFormLayout(box)
+    form.setFieldGrowthPolicy(QtWidgets.QFormLayout.AllNonFixedFieldsGrow)
+    return box, form
+
+
+def hint_label():
+    lbl = QtWidgets.QLabel()
+    lbl.setWordWrap(True)
+    lbl.setStyleSheet("color: #9a9a9a; font-size: 12px;")
+    return lbl
 
 
 # =============================================================================
@@ -611,63 +661,105 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.link: Optional[DeviceLink] = None
         self.device_settings: Optional[dict] = None
+        self.saved_settings: Optional[dict] = None
+        self.firmware = ""
         self.recorder: Optional[Recorder] = None
+        self.rec_started = 0.0
         self.nmea: Optional[NmeaServer] = None
 
         self.n_samples = 0
         self.sample_time = sample_period(16)
         self.history: Optional[np.ndarray] = None
         self.filled = 0
+        self.ascan_x = np.zeros(0)
         self.latest: Optional[EchoFrame] = None
         self.depth_m: Optional[float] = None
         self.depth_window = deque(maxlen=1)
         self.dirty = False
-        self.paused = False
         self.frames = 0
         self.dropped = 0
         self.last_seq = None
+        self.last_ok = self.last_bad = 0
         self.last_nmea = 0.0
 
-        tabs = QtWidgets.QTabWidget()
-        tabs.addTab(self._build_sonar_tab(), "Sonar")
-        tabs.addTab(self._build_device_tab(), "Device")
-        tabs.addTab(self._build_display_tab(), "Display")
-        self.setCentralWidget(tabs)
+        self._port_devices = None
+        self.manual_disconnect = False
+        self.autoconnect_pause_until = 0.0
 
-        self.status = QtWidgets.QLabel("Not connected")
-        self.statusBar().addWidget(self.status, 1)
+        central = QtWidgets.QWidget()
+        v = QtWidgets.QVBoxLayout(central)
+        v.setContentsMargins(6, 6, 6, 0)
+        v.setSpacing(6)
+        v.addLayout(self._build_connection_bar())
+        self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_sonar_tab(), "Sonar")
+        self.tabs.addTab(self._build_settings_tab(), "Settings")
+        v.addWidget(self.tabs, 1)
+        self.setCentralWidget(central)
+
+        self.rate_label = QtWidgets.QLabel("")
+        self.statusBar().addPermanentWidget(self.rate_label)
+
+        self.apply_timer = QtCore.QTimer(self, singleShot=True, interval=300, timeout=self.apply_changes)
 
         self._load_ui_settings()
-        self._refresh_ports()
-        self._update_link_buttons()
+        self._update_controls()
+        self._update_hints()
 
-        self.redraw_timer = QtCore.QTimer(self, timeout=self._redraw)
-        self.redraw_timer.start(33)  # ~30 fps max, independent of ping rate
-        self.stats_timer = QtCore.QTimer(self, timeout=self._update_stats)
-        self.stats_timer.start(1000)
+        QtCore.QTimer(self, timeout=self._redraw).start(33)         # max ~30 fps redraw
+        QtCore.QTimer(self, timeout=self._update_stats).start(1000)
+        QtCore.QTimer(self, timeout=self._poll_ports).start(1500)   # hot-plug + auto-connect
+        QtCore.QTimer.singleShot(0, self._poll_ports)
 
-    # ------------------------------------------------------------------ UI
+    # ================================================================== UI build
+    def _build_connection_bar(self):
+        h = QtWidgets.QHBoxLayout()
+        self.conn_dot = QtWidgets.QLabel("●")
+        self.conn_dot.setStyleSheet("color: #666; font-size: 18px;")
+        h.addWidget(self.conn_dot)
+        self.port_combo = QtWidgets.QComboBox()
+        self.port_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.port_combo.setMinimumContentsLength(10)
+        self.port_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+        self.port_combo.setPlaceholderText("No device found")
+        h.addWidget(self.port_combo, 1)
+        self.connect_btn = QtWidgets.QPushButton("Connect", clicked=self.toggle_connection)
+        self.connect_btn.setMinimumWidth(100)
+        h.addWidget(self.connect_btn)
+        more = QtWidgets.QToolButton(text="⋯")
+        more.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(more)
+        menu.addAction("Listen on UDP…", self.connect_udp)
+        menu.addAction("Replay a recording…", self.connect_replay)
+        menu.addSeparator()
+        menu.addAction("Open recordings folder", self._open_record_dir)
+        menu.addAction("Full screen  (F11)", self.toggle_fullscreen)
+        more.setMenu(menu)
+        h.addWidget(more)
+        return h
+
     def _build_sonar_tab(self):
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
-        v.setContentsMargins(4, 4, 4, 4)
+        v.setContentsMargins(0, 4, 0, 4)
 
         top = QtWidgets.QHBoxLayout()
-        self.depth_label = QtWidgets.QLabel("--- m")
-        self.depth_label.setStyleSheet("color: #00ffcc; font-size: 48px; font-weight: bold;")
+        self.depth_label = QtWidgets.QLabel("---")
+        self.depth_label.setStyleSheet("color: #00ffcc; font-size: 52px; font-weight: bold;")
         top.addWidget(self.depth_label, 1)
         self.info_label = QtWidgets.QLabel("")
         self.info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.info_label.setStyleSheet("color: #9a9a9a;")
         top.addWidget(self.info_label)
         v.addLayout(top)
 
-        split = QtWidgets.QSplitter(Qt.Vertical)
-
+        # history (left) and latest ping (right) share one depth axis, surface on top
+        split = QtWidgets.QSplitter(Qt.Horizontal)
         self.waterfall = pg.PlotWidget()
         self.waterfall.setMouseEnabled(x=False, y=False)
+        self.waterfall.hideButtons()
         self.waterfall.invertY(True)
-        self.waterfall.setLabel("left", "Depth", "m")
-        self.waterfall.setLabel("bottom", "Pings")
+        self.waterfall.hideAxis("bottom")
         self.waterfall.showGrid(x=False, y=True, alpha=0.3)
         self.img = pg.ImageItem(axisOrder="row-major")
         self.waterfall.addItem(self.img)
@@ -677,227 +769,252 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.ascan = pg.PlotWidget()
         self.ascan.setMouseEnabled(x=False, y=False)
-        self.ascan.setLabel("bottom", "Depth", "m")
-        self.ascan.setLabel("left", "Amplitude")
-        self.ascan.setYRange(0, 255, padding=0.02)
-        self.ascan_blind = pg.LinearRegionItem(movable=False, brush=pg.mkBrush(255, 255, 255, 25))
+        self.ascan.hideButtons()
+        self.ascan.setYLink(self.waterfall)
+        self.ascan.invertY(True)
+        self.ascan.hideAxis("left")
+        self.ascan.hideAxis("bottom")
+        self.ascan.setXRange(0, 255, padding=0.02)
+        self.ascan.showGrid(x=False, y=True, alpha=0.3)
+        self.ascan_blind = pg.LinearRegionItem(orientation="horizontal", movable=False,
+                                               brush=pg.mkBrush(255, 255, 255, 25))
         self.ascan.addItem(self.ascan_blind)
         self.ascan_curve = self.ascan.plot(pen=pg.mkPen("c", width=1))
-        self.ascan_depth = pg.InfiniteLine(angle=90, pen=pg.mkPen("r", width=2))
+        self.ascan_depth = pg.InfiniteLine(angle=0, pen=pg.mkPen("r", width=2))
         self.ascan.addItem(self.ascan_depth)
-        self.ascan_thr = pg.InfiniteLine(angle=0, pen=pg.mkPen("y", style=Qt.DashLine))
+        self.ascan_thr = pg.InfiniteLine(angle=90, pen=pg.mkPen("y", style=Qt.DashLine))
         self.ascan.addItem(self.ascan_thr)
         split.addWidget(self.ascan)
-        split.setSizes([600, 180])
+        split.setStretchFactor(0, 3)
+        split.setStretchFactor(1, 1)
+        split.setSizes([360, 120])
         v.addWidget(split, 1)
 
         row = QtWidgets.QHBoxLayout()
-        self.start_btn = QtWidgets.QPushButton("Start / Stop", clicked=self.toggle_streaming)
-        self.single_btn = QtWidgets.QPushButton("Single ping", clicked=lambda: self.link and self.link.ping_once())
-        self.pause_btn = QtWidgets.QPushButton("Freeze", checkable=True, toggled=self._set_paused)
-        clear_btn = QtWidgets.QPushButton("Clear", clicked=self._clear_history)
-        for b in (self.start_btn, self.single_btn, self.pause_btn, clear_btn):
+        self.start_btn = QtWidgets.QPushButton("▶  Start", clicked=self.toggle_streaming)
+        self.rec_btn = QtWidgets.QPushButton("●  Record", clicked=self.toggle_recording)
+        for b in (self.start_btn, self.rec_btn):
+            b.setMinimumHeight(40)
             row.addWidget(b)
         v.addLayout(row)
         return w
 
-    def _build_device_tab(self):
+    def _build_settings_tab(self):
         page = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(page)
+        self.param_widgets = {}
+        self.param_rows = {}
 
-        # --- connection
-        conn = QtWidgets.QGroupBox("Connection")
-        g = QtWidgets.QGridLayout(conn)
-        self.port_combo = QtWidgets.QComboBox()
-        self.port_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.port_combo.setMinimumContentsLength(8)
-        self.port_combo.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-        g.addWidget(QtWidgets.QLabel("Serial"), 0, 0)
-        g.addWidget(self.port_combo, 0, 1)
-        g.addWidget(QtWidgets.QPushButton("↻", clicked=self._refresh_ports, maximumWidth=32), 0, 2)
+        def add_param(form, name):
+            label, kind, opts, suffix, tip = PARAMS[name]
+            w = make_param_widget(kind, opts, suffix)
+            w.setToolTip(tip)
+            (w.valueChanged if isinstance(w, QtWidgets.QSpinBox) else w.currentIndexChanged).connect(self._on_param_edited)
+            lbl = QtWidgets.QLabel(label)
+            lbl.setToolTip(tip)
+            form.addRow(lbl, w)
+            self.param_widgets[name] = w
+            self.param_rows[name] = (lbl, w)
+
+        self.hints = {}
+        for title, names in GROUPS:
+            box, form = group(title)
+            for name in names:
+                add_param(form, name)
+            self.hints[title] = hint_label()
+            form.addRow(self.hints[title])
+            v.addWidget(box)
+
+        # ---- display (PC side only)
+        box, f = group("Display")
+        sos = QtWidgets.QHBoxLayout()
+        self.sound_speed = QtWidgets.QSpinBox(minimum=200, maximum=2000, value=1440, suffix=" m/s")
+        self.sound_speed.valueChanged.connect(self._geometry_changed)
+        sos.addWidget(self.sound_speed, 1)
+        preset = QtWidgets.QComboBox()
+        preset.addItem("Preset…")
+        for text, val in SOUND_PRESETS:
+            preset.addItem(f"{text} ({val})", val)
+        preset.activated.connect(lambda i: (i and self.sound_speed.setValue(preset.itemData(i)), preset.setCurrentIndex(0)))
+        sos.addWidget(preset)
+        f.addRow("Speed of sound", sos)
+        self.units = QtWidgets.QComboBox()
+        self.units.addItems(["Meters", "Feet"])
+        self.units.currentIndexChanged.connect(self._geometry_changed)
+        f.addRow("Units", self.units)
+        self.cmap_combo = QtWidgets.QComboBox()
+        self.cmap_combo.addItems(COLORMAPS)
+        self.cmap_combo.currentTextChanged.connect(lambda n: self.img.setLookupTable(make_lut(n)))
+        f.addRow("Colors", self.cmap_combo)
+        self.levels_combo = QtWidgets.QComboBox()
+        self.levels_combo.addItems(["Auto", "Fixed (0–255)"])
+        self.levels_combo.currentIndexChanged.connect(lambda *_: setattr(self, "dirty", True))
+        f.addRow("Contrast", self.levels_combo)
+        self.history_rows = QtWidgets.QSpinBox(minimum=50, maximum=3000, value=300, suffix=" pings")
+        self.history_rows.setKeyboardTracking(False)
+        self.history_rows.valueChanged.connect(self._reset_history)
+        f.addRow("History", self.history_rows)
+        self.smoothing = QtWidgets.QSpinBox(minimum=1, maximum=25, value=1, suffix=" pings")
+        self.smoothing.setSpecialValueText("Off")
+        self.smoothing.setToolTip("Median of the last N depth readings, for a calmer depth display")
+        self.smoothing.valueChanged.connect(lambda n: setattr(self, "depth_window", deque(self.depth_window, maxlen=n)))
+        f.addRow("Depth smoothing", self.smoothing)
+        self.show_ascan = QtWidgets.QCheckBox("Show current ping next to the history", checked=True)
+        self.show_ascan.toggled.connect(self.ascan.setVisible)
+        f.addRow(self.show_ascan)
+        v.addWidget(box)
+
+        # ---- NMEA output
+        box, f = group("Chart plotter output (NMEA over TCP)")
+        self.nmea_check = QtWidgets.QCheckBox("Send depth (SDDBT + SDDPT, once per second)")
+        self.nmea_check.toggled.connect(self._toggle_nmea)
+        f.addRow(self.nmea_check)
+        self.nmea_port = QtWidgets.QSpinBox(minimum=1, maximum=65535, value=10110)
+        f.addRow("Port", self.nmea_port)
+        self.nmea_hint = hint_label()
+        f.addRow(self.nmea_hint)
+        v.addWidget(box)
+
+        # ---- device
+        box, f = group("Device")
+        self.autoconnect = QtWidgets.QCheckBox("Connect automatically when the sonar is plugged in", checked=True)
+        f.addRow(self.autoconnect)
         self.baud_combo = QtWidgets.QComboBox()
         self.baud_combo.addItems(["1000000", "2000000"])
-        g.addWidget(self.baud_combo, 0, 3)
-        self.serial_btn = QtWidgets.QPushButton("Connect", clicked=self.toggle_serial)
-        g.addWidget(self.serial_btn, 0, 4)
+        self.baud_combo.setToolTip("Must match UART_BAUD in the firmware")
+        f.addRow("Baud rate", self.baud_combo)
+        btns = QtWidgets.QHBoxLayout()
+        self.save_btn = QtWidgets.QPushButton("Save to device", clicked=self.save_to_device)
+        self.save_btn.setToolTip("Store the current settings in the Arduino's EEPROM so they survive a power cycle")
+        self.defaults_btn = QtWidgets.QPushButton("Restore defaults", clicked=self.restore_defaults)
+        btns.addWidget(self.save_btn)
+        btns.addWidget(self.defaults_btn)
+        f.addRow(btns)
+        self.device_hint = hint_label()
+        f.addRow(self.device_hint)
+        v.addWidget(box)
 
-        g.addWidget(QtWidgets.QLabel("UDP"), 1, 0)
-        self.udp_port = QtWidgets.QSpinBox(minimum=1, maximum=65535, value=5005)
-        g.addWidget(self.udp_port, 1, 1)
-        self.udp_btn = QtWidgets.QPushButton("Listen", clicked=self.toggle_udp)
-        g.addWidget(self.udp_btn, 1, 4)
-
-        g.addWidget(QtWidgets.QLabel("File"), 2, 0)
-        self.replay_btn = QtWidgets.QPushButton("Replay recording…", clicked=self.toggle_replay)
-        g.addWidget(self.replay_btn, 2, 1, 1, 4)
-        v.addWidget(conn)
-
-        # --- device settings
-        dev = QtWidgets.QGroupBox("Device settings")
-        dv = QtWidgets.QVBoxLayout(dev)
-        form = QtWidgets.QFormLayout()
-        self.param_widgets = {}
-        for name, label, kind, opts, tip in PARAM_SPECS:
-            w = make_param_widget(kind, opts)
-            w.setToolTip(tip)
-            sig = w.valueChanged if isinstance(w, QtWidgets.QSpinBox) else w.currentIndexChanged
-            sig.connect(self._on_param_edited)
-            self.param_widgets[name] = w
-            form.addRow(label, w)
-        dv.addLayout(form)
-        self.range_info = QtWidgets.QLabel("")
-        self.range_info.setWordWrap(True)
-        self.range_info.setStyleSheet("color: #aaaaaa;")
-        dv.addWidget(self.range_info)
-
-        btns = QtWidgets.QGridLayout()
-        self.apply_btn = QtWidgets.QPushButton("Apply", clicked=self.apply_settings)
-        self.read_btn = QtWidgets.QPushButton("Read from device", clicked=lambda: self.link and self.link.request_settings())
-        self.save_btn = QtWidgets.QPushButton("Save to EEPROM", clicked=self.save_to_eeprom)
-        self.defaults_btn = QtWidgets.QPushButton("Factory defaults", clicked=self.factory_defaults)
-        btns.addWidget(self.apply_btn, 0, 0)
-        btns.addWidget(self.read_btn, 0, 1)
-        btns.addWidget(self.save_btn, 1, 0)
-        btns.addWidget(self.defaults_btn, 1, 1)
-        dv.addLayout(btns)
-        v.addWidget(dev)
-
-        # --- raw TUSS4470 register access
-        reg = QtWidgets.QGroupBox("TUSS4470 register (advanced)")
-        h = QtWidgets.QHBoxLayout(reg)
+        # ---- advanced (collapsed)
+        self.adv_toggle = QtWidgets.QToolButton(text="Advanced", checkable=True)
+        self.adv_toggle.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self.adv_toggle.setArrowType(Qt.RightArrow)
+        self.adv_toggle.setStyleSheet("QToolButton { border: none; font-weight: bold; }")
+        v.addWidget(self.adv_toggle)
+        self.adv_box = QtWidgets.QWidget()
+        av = QtWidgets.QVBoxLayout(self.adv_box)
+        av.setContentsMargins(0, 0, 0, 0)
+        box, f = group("TUSS4470 registers")
+        add_param(f, "vdrv_reg")
+        reg = QtWidgets.QHBoxLayout()
         self.reg_addr = QtWidgets.QSpinBox(minimum=0, maximum=0x3F, prefix="0x")
         self.reg_addr.setDisplayIntegerBase(16)
         self.reg_val = QtWidgets.QSpinBox(minimum=0, maximum=0xFF, prefix="0x")
         self.reg_val.setDisplayIntegerBase(16)
-        h.addWidget(QtWidgets.QLabel("Addr"))
-        h.addWidget(self.reg_addr)
-        h.addWidget(QtWidgets.QLabel("Value"))
-        h.addWidget(self.reg_val)
         self.reg_read_btn = QtWidgets.QPushButton("Read", clicked=lambda: self.link and self.link.tuss_read(self.reg_addr.value()))
         self.reg_write_btn = QtWidgets.QPushButton(
             "Write", clicked=lambda: self.link and self.link.tuss_write(self.reg_addr.value(), self.reg_val.value()))
-        h.addWidget(self.reg_read_btn)
-        h.addWidget(self.reg_write_btn)
-        v.addWidget(reg)
-
-        # --- log
+        for wdg in (QtWidgets.QLabel("Reg"), self.reg_addr, QtWidgets.QLabel("="), self.reg_val, self.reg_read_btn, self.reg_write_btn):
+            reg.addWidget(wdg)
+        f.addRow(reg)
+        av.addWidget(box)
+        box, f = group("Log")
         self.log_view = QtWidgets.QPlainTextEdit(readOnly=True)
         self.log_view.setMaximumBlockCount(500)
-        self.log_view.setMinimumHeight(100)
-        v.addWidget(self.log_view, 1)
+        self.log_view.setMinimumHeight(140)
+        f.addRow(self.log_view)
+        av.addWidget(box)
+        self.adv_box.setVisible(False)
+        self.adv_toggle.toggled.connect(lambda on: (self.adv_box.setVisible(on),
+                                                    self.adv_toggle.setArrowType(Qt.DownArrow if on else Qt.RightArrow)))
+        v.addWidget(self.adv_box)
+        v.addStretch(1)
 
         scroll = QtWidgets.QScrollArea(widgetResizable=True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setWidget(page)
         return scroll
 
-    def _build_display_tab(self):
-        page = QtWidgets.QWidget()
-        v = QtWidgets.QVBoxLayout(page)
-
-        disp = QtWidgets.QGroupBox("Display")
-        f = QtWidgets.QFormLayout(disp)
-        sos = QtWidgets.QHBoxLayout()
-        self.sound_speed = QtWidgets.QSpinBox(minimum=200, maximum=2000, value=1440, suffix=" m/s")
-        self.sound_speed.valueChanged.connect(self._geometry_changed)
-        sos.addWidget(self.sound_speed)
-        preset = QtWidgets.QComboBox()
-        preset.addItem("Presets…")
-        for text, val in SOUND_PRESETS:
-            preset.addItem(f"{text} ({val})", val)
-        preset.activated.connect(lambda i: i and self.sound_speed.setValue(preset.itemData(i)))
-        sos.addWidget(preset)
-        f.addRow("Speed of sound", sos)
-
-        self.history_rows = QtWidgets.QSpinBox(minimum=50, maximum=3000, value=300, suffix=" pings")
-        self.history_rows.valueChanged.connect(self._clear_history)
-        f.addRow("Waterfall history", self.history_rows)
-
-        self.cmap_combo = QtWidgets.QComboBox()
-        self.cmap_combo.addItems(COLORMAPS)
-        self.cmap_combo.currentTextChanged.connect(lambda n: self.img.setLookupTable(make_lut(n)))
-        f.addRow("Color map", self.cmap_combo)
-
-        self.levels_combo = QtWidgets.QComboBox()
-        self.levels_combo.addItems(["Auto contrast (mean ± 2σ)", "Full range (0–255)"])
-        f.addRow("Contrast", self.levels_combo)
-
-        self.smoothing = QtWidgets.QSpinBox(minimum=1, maximum=25, value=1, suffix=" pings")
-        self.smoothing.setSpecialValueText("off")
-        self.smoothing.setToolTip("Median filter over the last N valid depth readings (1 = off)")
-        self.smoothing.valueChanged.connect(lambda n: setattr(self, "depth_window", deque(self.depth_window, maxlen=n)))
-        f.addRow("Depth smoothing", self.smoothing)
-
-        self.show_ascan = QtWidgets.QCheckBox("Show A-scan (current ping)", checked=True)
-        self.show_ascan.toggled.connect(self.ascan.setVisible)
-        f.addRow(self.show_ascan)
-        self.show_depth = QtWidgets.QCheckBox("Show large depth readout", checked=True)
-        self.show_depth.toggled.connect(self.depth_label.setVisible)
-        f.addRow(self.show_depth)
-        v.addWidget(disp)
-
-        nm = QtWidgets.QGroupBox("NMEA 0183 output (TCP)")
-        f2 = QtWidgets.QFormLayout(nm)
-        self.nmea_port = QtWidgets.QSpinBox(minimum=1, maximum=65535, value=10110)
-        f2.addRow("Port", self.nmea_port)
-        self.nmea_check = QtWidgets.QCheckBox("Enable (sends SDDBT + SDDPT once per second)")
-        self.nmea_check.toggled.connect(self._toggle_nmea)
-        f2.addRow(self.nmea_check)
-        self.nmea_info = QtWidgets.QLabel(f"Connect your chart plotter to {get_local_ip()}:<port>")
-        self.nmea_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        f2.addRow(self.nmea_info)
-        v.addWidget(nm)
-
-        rec = QtWidgets.QGroupBox("Recording")
-        h = QtWidgets.QHBoxLayout(rec)
-        self.rec_btn = QtWidgets.QPushButton("Start recording…", checkable=True, toggled=self._toggle_recording)
-        h.addWidget(self.rec_btn)
-        self.rec_info = QtWidgets.QLabel("")
-        h.addWidget(self.rec_info, 1)
-        v.addWidget(rec)
-
-        v.addStretch(1)
-        return page
-
-    # ------------------------------------------------------------ settings persistence
+    # ================================================================== persistence
     def _load_ui_settings(self):
         q = self.qs
         self.sound_speed.setValue(q.value("sound_speed", 1440, type=int))
+        self.units.setCurrentIndex(q.value("units", 0, type=int))
         self.history_rows.setValue(q.value("history_rows", 300, type=int))
         self.cmap_combo.setCurrentText(q.value("cmap", "cyclic"))
         self.img.setLookupTable(make_lut(self.cmap_combo.currentText()))
         self.levels_combo.setCurrentIndex(q.value("levels", 0, type=int))
         self.smoothing.setValue(q.value("smoothing", 1, type=int))
         self.show_ascan.setChecked(q.value("show_ascan", True, type=bool))
-        self.show_depth.setChecked(q.value("show_depth", True, type=bool))
         self.nmea_port.setValue(q.value("nmea_port", 10110, type=int))
-        self.udp_port.setValue(q.value("udp_port", 5005, type=int))
+        self.autoconnect.setChecked(q.value("autoconnect", True, type=bool))
         self.baud_combo.setCurrentText(q.value("baud", "1000000"))
 
     def _save_ui_settings(self):
         q = self.qs
-        q.setValue("sound_speed", self.sound_speed.value())
-        q.setValue("history_rows", self.history_rows.value())
-        q.setValue("cmap", self.cmap_combo.currentText())
-        q.setValue("levels", self.levels_combo.currentIndex())
-        q.setValue("smoothing", self.smoothing.value())
-        q.setValue("show_ascan", self.show_ascan.isChecked())
-        q.setValue("show_depth", self.show_depth.isChecked())
-        q.setValue("nmea_port", self.nmea_port.value())
-        q.setValue("udp_port", self.udp_port.value())
-        q.setValue("baud", self.baud_combo.currentText())
-        q.setValue("serial_port", self.port_combo.currentText())
+        for key, val in [("sound_speed", self.sound_speed.value()), ("units", self.units.currentIndex()),
+                         ("history_rows", self.history_rows.value()), ("cmap", self.cmap_combo.currentText()),
+                         ("levels", self.levels_combo.currentIndex()), ("smoothing", self.smoothing.value()),
+                         ("show_ascan", self.show_ascan.isChecked()), ("nmea_port", self.nmea_port.value()),
+                         ("autoconnect", self.autoconnect.isChecked()), ("baud", self.baud_combo.currentText())]:
+            q.setValue(key, val)
+        if isinstance(self.link, SerialLink):
+            q.setValue("serial_port", self.link.port)
 
-    # ------------------------------------------------------------ connection
-    def _refresh_ports(self):
-        current = self.port_combo.currentText() or self.qs.value("serial_port", "")
-        self.port_combo.clear()
-        ports = sorted(p.device for p in serial.tools.list_ports.comports())
-        # prefer /dev/cu.* on macOS; tty.* blocks on open
-        ports = [p for p in ports if not p.startswith("/dev/tty.")] or ports
-        self.port_combo.addItems(ports)
-        if current in ports:
-            self.port_combo.setCurrentText(current)
+    # ================================================================== connection
+    def _poll_ports(self):
+        """Keep the port list current (hot-plug) and auto-connect when the sonar appears."""
+        if self.link is not None:
+            return
+        ports = list_serial_ports()
+        devices = [d for d, _, _ in ports]
+        if devices != self._port_devices:
+            if self._port_devices is not None and set(devices) != set(self._port_devices):
+                self.manual_disconnect = False  # something was (re)plugged
+            self._port_devices = devices
+            wanted = self.port_combo.currentData() or self.qs.value("serial_port", "")
+            self.port_combo.blockSignals(True)
+            self.port_combo.clear()
+            for dev, label, _ in ports:
+                self.port_combo.addItem(label, dev)
+            i = self.port_combo.findData(wanted)
+            self.port_combo.setCurrentIndex(i if i >= 0 else (0 if ports else -1))
+            self.port_combo.blockSignals(False)
+            self._update_controls()
+
+        if (self.autoconnect.isChecked() and not self.manual_disconnect
+                and time.monotonic() > self.autoconnect_pause_until):
+            remembered = self.qs.value("serial_port", "")
+            target = remembered if remembered in devices else next((d for d, _, likely in ports if likely), None)
+            if target:
+                self.port_combo.setCurrentIndex(self.port_combo.findData(target))
+                self.connect_serial(target)
+
+    def toggle_connection(self):
+        if self.link is not None:
+            self.manual_disconnect = True
+            self._stop_link()
+        elif self.port_combo.currentData():
+            self.manual_disconnect = False
+            self.connect_serial(self.port_combo.currentData())
+
+    def connect_serial(self, port: str):
+        self._start_link(SerialLink(port, int(self.baud_combo.currentText())))
+
+    def connect_udp(self):
+        port, ok = QtWidgets.QInputDialog.getInt(self, "Listen on UDP", "UDP port:",
+                                                 self.qs.value("udp_port", 5005, type=int), 1, 65535)
+        if ok:
+            self.qs.setValue("udp_port", port)
+            self.manual_disconnect = True  # don't let auto-connect take over
+            self._start_link(UdpLink(port))
+
+    def connect_replay(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Replay recording", RECORD_DIR,
+                                                        "Open Echo recording (*.oerec);;All files (*)")
+        if path:
+            self.manual_disconnect = True
+            self._start_link(ReplayLink(path))
 
     def _start_link(self, link: DeviceLink):
         self._stop_link()
@@ -905,157 +1022,189 @@ class MainWindow(QtWidgets.QMainWindow):
         link.echo_received.connect(self._on_echo)
         link.settings_received.connect(self._on_settings)
         link.register_received.connect(self._on_register)
-        link.message.connect(self.log)
+        link.message.connect(self._on_message)
         link.link_state.connect(self._on_link_state)
-        with_rec = self.recorder
-        link.set_recorder(with_rec)
-        self.device_settings = None
+        link.set_recorder(self.recorder)
+        self.device_settings = self.saved_settings = None
         self.last_seq = None
         self.dropped = 0
+        self.last_ok = self.last_bad = 0
+        self._set_conn_state("connecting", "Connecting…")
         link.start()
-        self._update_link_buttons()
+        self._update_controls()
 
     def _stop_link(self):
         if self.link is not None:
             link, self.link = self.link, None
             link.set_recorder(None)
             link.stop()
-        self._update_link_buttons()
-
-    def toggle_serial(self):
-        if isinstance(self.link, SerialLink):
-            self._stop_link()
-        elif self.port_combo.currentText():
-            self._start_link(SerialLink(self.port_combo.currentText(), int(self.baud_combo.currentText())))
-        else:
-            self.log("No serial port selected")
-
-    def toggle_udp(self):
-        if isinstance(self.link, UdpLink):
-            self._stop_link()
-        else:
-            self._start_link(UdpLink(self.udp_port.value()))
-
-    def toggle_replay(self):
-        if isinstance(self.link, ReplayLink):
-            self._stop_link()
-            return
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open recording", "", "Open Echo recording (*.oerec);;All files (*)")
-        if path:
-            self._start_link(ReplayLink(path))
+            self._set_conn_state("off", "Not connected")
+        self.device_settings = None
+        self._update_controls()
 
     def _on_link_state(self, connected: bool, desc: str):
         if self.sender() is not self.link:
             return
         self.log(desc)
-        self.status.setText(desc if connected else f"Not connected ({desc})")
-        if not connected:
+        if connected:
+            self._set_conn_state("on", desc)
+        else:
+            if not desc.startswith("Disconnected") and not desc.startswith("Replay finished"):
+                self.autoconnect_pause_until = time.monotonic() + 5  # failed: don't hammer the port
             self.link = None
-        self._update_link_buttons()
+            self.device_settings = None
+            self._set_conn_state("off", desc)
+            self._port_devices = None  # force a fresh port scan
+        self._update_controls()
 
-    def _update_link_buttons(self):
+    def _set_conn_state(self, state: str, text: str):
+        color = {"on": "#00d084", "connecting": "#e0b000", "off": "#666"}[state]
+        self.conn_dot.setStyleSheet(f"color: {color}; font-size: 18px;")
+        self.conn_dot.setToolTip(text)
+        self.statusBar().showMessage(text, 4000)
+
+    def _update_controls(self):
         link = self.link
-        self.serial_btn.setText("Disconnect" if isinstance(link, SerialLink) else "Connect")
-        self.udp_btn.setText("Stop" if isinstance(link, UdpLink) else "Listen")
-        self.replay_btn.setText("Stop replay" if isinstance(link, ReplayLink) else "Replay recording…")
-        can_cmd = link is not None and not isinstance(link, ReplayLink)
-        for b in (self.apply_btn, self.read_btn, self.save_btn, self.defaults_btn,
-                  self.reg_read_btn, self.reg_write_btn, self.start_btn, self.single_btn):
-            b.setEnabled(can_cmd)
+        connected = link is not None
+        can_cmd = connected and not isinstance(link, ReplayLink)
+        has_settings = can_cmd and self.device_settings is not None
+        self.connect_btn.setText("Disconnect" if connected else "Connect")
+        self.connect_btn.setEnabled(connected or self.port_combo.count() > 0)
+        self.port_combo.setEnabled(not connected)
+        self.start_btn.setEnabled(has_settings)
+        streaming = bool(self.device_settings and self.device_settings["streaming"])
+        self.start_btn.setText("■  Stop" if streaming else "▶  Start")
+        for w in list(self.param_widgets.values()) + [self.save_btn, self.defaults_btn, self.reg_read_btn, self.reg_write_btn]:
+            w.setEnabled(has_settings)
+        if not connected:
+            self.rate_label.setText("")
 
-    # ------------------------------------------------------------ device settings
+    # ================================================================== device settings
     def _on_settings(self, s: dict):
+        first = self.device_settings is None
         self.device_settings = s
-        for name, w in self.param_widgets.items():
+        if first or self.saved_settings is None:
+            self.saved_settings = dict(s)  # what the device booted with = what is stored
+        for name in APPLY_ORDER:
             if name == "blindzone":
-                continue
-            set_widget_value(w, s[name])
-        self.param_widgets["blindzone"].setMaximum(s["num_samples"] - 1)
-        set_widget_value(self.param_widgets["blindzone"], s["blindzone"])
-        self.start_btn.setText("Stop" if s["streaming"] else "Start")
-        self._on_param_edited()
+                self.param_widgets["blindzone"].setMaximum(s["num_samples"] - 1)
+            set_widget_value(self.param_widgets[name], s[name])
+        self._update_controls()
+        self._update_hints()
 
     def _on_param_edited(self, *_):
-        n = widget_value(self.param_widgets["num_samples"])
-        bz_w = self.param_widgets["blindzone"]
-        bz_w.setMaximum(n - 1)
-        t = sample_period(widget_value(self.param_widgets["adc_prescaler"]))
-        mps = t * self.sound_speed.value() / 2
-        bz = widget_value(bz_w)
-        ping_ms = n * t * 1000
-        interval = widget_value(self.param_widgets["ping_interval"])
-        f_req = widget_value(self.param_widgets["drive_freq"])
-        f_act = actual_drive_freq(f_req)
-        pulses = widget_value(self.param_widgets["burst_pulses"])
-        burst_us = pulses / f_act * 1e6
-        mode = "sampling paused during burst" if f_req > ISR_BURST_MAX_FREQ else "sampling continues during burst"
-        self.range_info.setText(
-            f"Range 0 – {n * mps:.1f} m · blind zone {bz * mps:.2f} m · "
-            f"{mps * 100:.2f} cm/sample · ping {ping_ms:.1f} ms (≈{1000 / (ping_ms + interval + 1):.0f} pings/s)\n"
-            f"Drive {f_act / 1000:.3f} kHz actual · burst {burst_us:.0f} µs ({mode})")
-        # highlight fields that differ from the device
-        dev = self.device_settings
-        for name, w in self.param_widgets.items():
-            changed = dev is not None and widget_value(w) != dev.get(name)
-            w.setStyleSheet("background-color: #5a4a00;" if changed else "")
+        self._update_hints()
+        self.apply_timer.start()  # auto-apply shortly after the last change
 
-    def apply_settings(self):
-        if not self.link:
+    def apply_changes(self):
+        if not self.link or self.device_settings is None:
             return
-        changes = [(name, widget_value(w)) for name, w in self.param_widgets.items()
-                   if self.device_settings is None or widget_value(w) != self.device_settings[name]]
-        if not changes:
-            self.log("Nothing to apply")
-            return
-        for name, value in changes:  # order of PARAM_SPECS: num_samples before blindzone
-            self.link.set_param(name, value)
-        self.log("Applying: " + ", ".join(f"{n}={v}" for n, v in changes))
+        for name in APPLY_ORDER:
+            value = widget_value(self.param_widgets[name])
+            if value != self.device_settings[name]:
+                self.link.set_param(name, value)
 
-    def save_to_eeprom(self):
+    def save_to_device(self):
         if self.link:
-            self.apply_settings()
+            self.apply_timer.stop()
+            self.apply_changes()
             self.link.save_settings()
 
-    def factory_defaults(self):
+    def restore_defaults(self):
         if self.link and QtWidgets.QMessageBox.question(
-                self, "Factory defaults",
-                "Load the firmware's default settings?\n(EEPROM is only changed when you save.)") == QtWidgets.QMessageBox.Yes:
+                self, "Restore defaults",
+                "Load the firmware's default settings?\nThey are only stored permanently when you press 'Save to device'."
+        ) == QtWidgets.QMessageBox.Yes:
             self.link.load_defaults()
 
     def toggle_streaming(self):
-        if self.link:
-            on = not (self.device_settings and self.device_settings["streaming"])
-            self.link.set_param("streaming", 1 if on else 0)
+        if self.link and self.device_settings:
+            self.link.set_param("streaming", 0 if self.device_settings["streaming"] else 1)
+
+    def _update_hints(self):
+        w = self.param_widgets
+        n = widget_value(w["num_samples"])
+        w["blindzone"].setMaximum(n - 1)
+        t = sample_period(widget_value(w["adc_prescaler"]))
+        mps = t * self.sound_speed.value() / 2
+        ping_ms = n * t * 1000
+        rate = 1000 / (ping_ms + widget_value(w["ping_interval"]) + 1)
+        unit, k = ("ft", M_TO_FT) if self.units.currentIndex() else ("m", 1.0)
+        self.hints["Range"].setText(
+            f"Range {n * mps * k:.1f} {unit} · blind zone {widget_value(w['blindzone']) * mps * k:.2f} {unit} · "
+            f"resolution {mps * 100:.2f} cm · ≈{rate:.0f} pings/s")
+
+        f_req = widget_value(w["drive_freq"])
+        f_act = actual_drive_freq(f_req)
+        burst_us = widget_value(w["burst_pulses"]) / f_act * 1e6
+        tx = f"Actual {f_act / 1000:.3f} kHz · burst {burst_us:.0f} µs"
+        if f_req > ISR_BURST_MAX_FREQ:
+            tx += " · sampling pauses during the burst"
+        self.hints["Transmit"].setText(tx)
+
+        bpf = BPF_FREQ.get(widget_value(w["bpf_reg"]))
+        warn = ""
+        if bpf and f_act <= 250_000 and abs(bpf - f_act) / f_act > 0.15:
+            warn = f"⚠ Filter is set to {bpf // 1000} kHz but the transducer runs at {f_act / 1000:.0f} kHz."
+        self.hints["Receive"].setText(warn)
+        self.hints["Receive"].setVisible(bool(warn))
+
+        mode = widget_value(w["depth_mode"])
+        for name, visible in (("tuss_threshold", mode == 0), ("sw_threshold", mode == 2)):
+            for wdg in self.param_rows[name]:
+                wdg.setVisible(visible)
+        self.hints["Bottom detection"].setText(
+            ["Uses the TUSS4470 comparator output (OUT4).",
+             "Picks the strongest echo after the blind zone.",
+             "Picks the first sample above the threshold after the blind zone."][mode if mode in (0, 1, 2) else 0])
+
+        dev, saved = self.device_settings, self.saved_settings
+        unsaved = bool(dev and saved and any(dev[k] != saved[k] for k in APPLY_ORDER))
+        self.save_btn.setText("Save to device  •" if unsaved else "Save to device")
+        fw = f"Firmware: {self.firmware}. " if self.firmware else ""
+        self.device_hint.setText(fw + ("Changes are active but not saved — they are lost on power-off."
+                                       if unsaved else "Changes apply immediately."))
+        self.nmea_hint.setText(f"Point your chart plotter at {get_local_ip()}:{self.nmea_port.value()}")
 
     def _on_register(self, addr: int, value: int):
         self.log(f"TUSS4470 reg 0x{addr:02X} = 0x{value:02X}")
         if addr == self.reg_addr.value():
             self.reg_val.setValue(value)
 
-    # ------------------------------------------------------------ data
-    def _clear_history(self, *_):
+    def _on_message(self, text: str):
+        self.log(text)
+        if text.startswith("Device: Open Echo firmware"):
+            self.firmware = text.split("firmware", 1)[1].strip()
+        elif text.startswith("Device: Settings saved"):
+            self.saved_settings = dict(self.device_settings) if self.device_settings else None
+        short = text.replace("Device: ", "")
+        self.statusBar().showMessage(short if len(short) <= 40 else short[:38] + "…", 5000)
+        self._update_hints()
+
+    # ================================================================== data
+    def _units(self):
+        return ("ft", M_TO_FT) if self.units.currentIndex() else ("m", 1.0)
+
+    def _reset_history(self, *_):
         self.history = None
         self.filled = 0
         self.img.clear()
-        self.dirty = True
-
-    def _set_paused(self, paused: bool):
-        self.paused = paused
-        self.pause_btn.setText("Frozen" if paused else "Freeze")
 
     def _geometry_changed(self, *_):
         self._apply_geometry()
-        self._on_param_edited()
+        self._update_hints()
 
     def _apply_geometry(self):
         if not self.n_samples:
             return
-        mps = self.sample_time * self.sound_speed.value() / 2
+        unit, k = self._units()
+        step = self.sample_time * self.sound_speed.value() / 2 * k  # display units per sample
         rows = self.history.shape[0] if self.history is not None else self.history_rows.value()
+        self.waterfall.setLabel("left", "Depth", unit)
+        self.waterfall.getAxis("left").enableAutoSIPrefix(False)
         self.waterfall.setXRange(0, rows, padding=0)
-        self.waterfall.setYRange(0, self.n_samples * mps, padding=0)
-        self.ascan.setXRange(0, self.n_samples * mps, padding=0)
-        self.ascan_x = np.arange(self.n_samples) * mps
+        self.waterfall.setYRange(0, self.n_samples * step, padding=0)
+        self.ascan_x = np.arange(self.n_samples) * step
         self.dirty = True
 
     def _on_echo(self, f: EchoFrame):
@@ -1077,14 +1226,12 @@ class MainWindow(QtWidgets.QMainWindow):
         if geometry:
             self._apply_geometry()
 
-        if not self.paused:
-            self.history[:-1] = self.history[1:]
-            self.history[-1] = f.samples
-            self.filled = min(self.filled + 1, rows)
-            self.latest = f
-            self.dirty = True
+        self.history[:-1] = self.history[1:]
+        self.history[-1] = f.samples
+        self.filled = min(self.filled + 1, rows)
+        self.latest = f
+        self.dirty = True
 
-        # depth (with optional median smoothing)
         mps = f.sample_time * self.sound_speed.value() / 2
         if f.depth_index is not None:
             self.depth_window.append(f.depth_index * mps)
@@ -1097,14 +1244,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.nmea.send_depth(self.depth_m)
 
     def _redraw(self):
+        if self.recorder:
+            secs = int(time.time() - self.rec_started)
+            self.rec_btn.setText(f"■  Stop recording  {secs // 60:02d}:{secs % 60:02d}")
         if not self.dirty or self.history is None or not self.filled:
             return
         self.dirty = False
-        # only draw the pings received so far, right-aligned (newest on the right)
-        h = self.history[-self.filled:]
+        unit, k = self._units()
+        step = self.sample_time * self.sound_speed.value() / 2 * k
+
+        h = self.history[-self.filled:]  # only pings received so far, newest on the right
         tr = QtGui.QTransform()
         tr.translate(self.history.shape[0] - self.filled, 0)
-        tr.scale(1.0, self.sample_time * self.sound_speed.value() / 2)
+        tr.scale(1.0, step)
         self.img.setTransform(tr)
         if self.levels_combo.currentIndex() == 0:
             sub = h[::4] if h.shape[0] > 40 else h
@@ -1117,48 +1269,43 @@ class MainWindow(QtWidgets.QMainWindow):
         self.img.setImage(h.T, autoLevels=False, levels=(lo, hi))
 
         f = self.latest
-        if f is None:
-            return
-        mps = f.sample_time * self.sound_speed.value() / 2
         if self.ascan.isVisible():
-            self.ascan_curve.setData(self.ascan_x, f.samples)
+            self.ascan_curve.setData(f.samples, self.ascan_x)
         dev = self.device_settings
+        self.ascan_blind.setVisible(dev is not None)
         if dev:
-            self.ascan_blind.setRegion((0, dev["blindzone"] * mps))
+            self.ascan_blind.setRegion((0, dev["blindzone"] * step))
             self.ascan_thr.setVisible(dev["depth_mode"] == 2)
             self.ascan_thr.setValue(dev["sw_threshold"])
-
-        if self.depth_m is not None:
-            self.depth_label.setText(f"{self.depth_m:.2f} m")
-            self.wf_depth_line.setVisible(True)
-            self.ascan_depth.setVisible(True)
-            self.wf_depth_line.setValue(f.depth_index * mps if f.depth_index is not None else self.depth_m)
-            self.ascan_depth.setValue(self.depth_m)
         else:
-            self.depth_label.setText("--- m")
-            self.wf_depth_line.setVisible(False)
-            self.ascan_depth.setVisible(False)
+            self.ascan_thr.setVisible(False)
 
-        parts = []
-        if f.depth_index is not None:
-            parts.append(f"index {f.depth_index}")
+        has_depth = self.depth_m is not None
+        for line in (self.wf_depth_line, self.ascan_depth):
+            line.setVisible(has_depth)
+            if has_depth:
+                line.setValue(self.depth_m * k)
+        self.depth_label.setText(f"{self.depth_m * k:.2f} {unit}" if has_depth else "---")
+
+        extra = []
         if f.temperature is not None:
-            parts.append(f"{f.temperature:.1f} °C")
+            extra.append(f"{f.temperature:.1f} °C")
         if f.drive_voltage is not None:
-            parts.append(f"VDRV {f.drive_voltage:.1f} V")
-        self.info_label.setText("\n".join(parts))
+            extra.append(f"VDRV {f.drive_voltage:.1f} V")
+        self.info_label.setText("\n".join(extra))
 
     def _update_stats(self):
         if self.link is None:
             return
         p = self.link.parser
-        rec = f" · REC {self.recorder.packets}" if self.recorder else ""
-        self.status.setText(f"{self.frames} pings/s · ok {p.ok} · bad {p.bad} · dropped {self.dropped}{rec}")
+        ok, bad = p.ok - self.last_ok, p.bad - self.last_bad
+        self.last_ok, self.last_bad = p.ok, p.bad
+        quality = f" · {100 * ok / (ok + bad):.0f}% ok" if bad else ""
+        drop = f" · {self.dropped} dropped" if self.dropped else ""
+        self.rate_label.setText(f"{self.frames} pings/s{quality}{drop}")
         self.frames = 0
-        if self.recorder:
-            self.rec_info.setText(f"{self.recorder.packets} packets → {os.path.basename(self.recorder.path)}")
 
-    # ------------------------------------------------------------ NMEA / recording
+    # ================================================================== NMEA / recording
     def _toggle_nmea(self, on: bool):
         if self.nmea:
             self.nmea.close()
@@ -1166,44 +1313,61 @@ class MainWindow(QtWidgets.QMainWindow):
         if on:
             try:
                 self.nmea = NmeaServer(self.nmea_port.value())
-                self.log(f"NMEA server listening on {get_local_ip()}:{self.nmea_port.value()}")
+                self.log(f"NMEA output on {get_local_ip()}:{self.nmea_port.value()}")
             except OSError as e:
-                self.log(f"NMEA server failed: {e}")
+                self._on_message(f"NMEA output failed: {e}")
                 self.nmea_check.setChecked(False)
         self.nmea_port.setEnabled(not on)
+        self._update_hints()
 
-    def _toggle_recording(self, on: bool):
-        if on:
-            default = time.strftime("openecho_%Y%m%d_%H%M%S.oerec")
-            path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Record to", default, "Open Echo recording (*.oerec)")
-            if not path:
-                self.rec_btn.setChecked(False)
+    def toggle_recording(self):
+        if self.recorder is None:
+            os.makedirs(RECORD_DIR, exist_ok=True)
+            path = os.path.join(RECORD_DIR, time.strftime("openecho_%Y-%m-%d_%H-%M-%S.oerec"))
+            try:
+                self.recorder = Recorder(path)
+            except OSError as e:
+                self._on_message(f"Cannot record: {e}")
                 return
-            self.recorder = Recorder(path)
+            self.rec_started = time.time()
             if self.link:
                 self.link.set_recorder(self.recorder)
-            self.rec_btn.setText("Stop recording")
+            self.rec_btn.setStyleSheet("background-color: #8b1e1e;")
             self.log(f"Recording to {path}")
-        elif self.recorder:
+            self.statusBar().showMessage("Recording…", 3000)
+        else:
             if self.link:
                 self.link.set_recorder(None)
             self.recorder.close()
-            self.log(f"Recording stopped: {self.recorder.packets} packets")
+            self.log(f"Saved {self.recorder.packets} packets to {self.recorder.path}")
+            self.statusBar().showMessage(f"Recording saved ({self.recorder.packets} packets)", 5000)
             self.recorder = None
-            self.rec_btn.setText("Start recording…")
-            self.rec_info.setText("")
+            self.rec_btn.setStyleSheet("")
+            self.rec_btn.setText("●  Record")
 
-    # ------------------------------------------------------------ misc
+    def _open_record_dir(self):
+        os.makedirs(RECORD_DIR, exist_ok=True)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(RECORD_DIR))
+
+    # ================================================================== misc
     def log(self, text: str):
-        self.log_view.appendPlainText(time.strftime("%H:%M:%S ") + text)
+        self.log_view.appendPlainText(time.strftime("%H:%M:%S  ") + text)
+
+    def toggle_fullscreen(self):
+        self.showNormal() if self.isFullScreen() else self.showFullScreen()
 
     def keyPressEvent(self, e):
-        if e.key() == Qt.Key_Q:
-            self.close()
-        elif e.key() == Qt.Key_C:
-            self.toggle_serial()
-        elif e.key() == Qt.Key_Space:
+        key = e.key()
+        if key == Qt.Key_Space:
             self.toggle_streaming()
+        elif key == Qt.Key_R:
+            self.toggle_recording()
+        elif key in (Qt.Key_F11, Qt.Key_F):
+            self.toggle_fullscreen()
+        elif key == Qt.Key_Escape and self.isFullScreen():
+            self.showNormal()
+        elif key == Qt.Key_Q:
+            self.close()
         else:
             super().keyPressEvent(e)
 
@@ -1220,7 +1384,7 @@ class MainWindow(QtWidgets.QMainWindow):
 def apply_dark_theme(app: QtWidgets.QApplication):
     if qdarktheme is not None:
         try:
-            qdarktheme.setup_theme("dark")               # pyqtdarktheme >= 2.0
+            qdarktheme.setup_theme("dark")                       # pyqtdarktheme >= 2.0
             return
         except AttributeError:
             try:
@@ -1228,7 +1392,7 @@ def apply_dark_theme(app: QtWidgets.QApplication):
                 return
             except Exception:
                 pass
-    app.setStyle("Fusion")                               # built-in fallback
+    app.setStyle("Fusion")                                       # built-in fallback
     pal = QtGui.QPalette()
     for role, color in [
         (QtGui.QPalette.Window, (43, 43, 43)), (QtGui.QPalette.Base, (30, 30, 30)),
