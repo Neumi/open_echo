@@ -1,0 +1,1683 @@
+<!doctype html>
+<!--
+  Open Echo interface -- browser version of echo_interface.py (protocol v2, see arduino/TUSS4470_arduino/protocol.h).
+
+  Single self-contained file: open it directly (file://) or host it on GitHub Pages.
+  Needs a Chromium browser (Chrome, Edge, Opera) on desktop for Web Serial.
+  Replaying recordings works in every browser.
+
+  Differences to the Python app:
+    * no UDP input     -- browsers cannot open raw UDP sockets
+    * no TCP NMEA server -- browsers cannot listen for connections; NMEA can be sent
+                            to a second serial port (USB-serial / RS-422 adapter) instead
+    * recordings are kept in memory and downloaded as .oerec when you stop recording
+      (same file format as the Python app, so both can replay each other's files)
+
+  Keys:  Space = start/stop pinging   R = record   F = full screen
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open Echo</title>
+<style>
+  :root {
+    --bg: #1b1d21;
+    --panel: #24272c;
+    --panel-2: #2d3137;
+    --border: #3a3f47;
+    --text: #e6e6e6;
+    --muted: #9a9a9a;
+    --accent: #00ffcc;
+    --accent-2: #00aa8c;
+    --ok: #00d084;
+    --warn: #e0b000;
+    --off: #666;
+    --rec: #8b1e1e;
+    --plot-bg: #000;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden;
+  }
+  body > * { flex: none; }
+  body > main { flex: 1; }
+  button, select, input { font: inherit; color: inherit; }
+  button {
+    background: var(--panel-2); border: 1px solid var(--border); border-radius: 6px;
+    padding: 6px 12px; cursor: pointer;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent-2); }
+  button:disabled, select:disabled, input:disabled { opacity: .45; cursor: default; }
+  button.primary { background: var(--accent-2); border-color: var(--accent-2); color: #001b15; font-weight: 600; }
+  select, input[type=number], input[type=text] {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; min-width: 0;
+  }
+  input[type=checkbox] { accent-color: var(--accent-2); }
+
+  /* ---- connection bar */
+  .bar { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  .dot { font-size: 18px; color: var(--off); line-height: 1; }
+  .bar select { flex: 1; width: 0; min-width: 0; text-overflow: ellipsis; }
+  .bar #connectBtn { min-width: 104px; }
+  .menu-wrap { position: relative; }
+  .menu {
+    position: absolute; right: 0; top: calc(100% + 4px); z-index: 10; min-width: 220px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 4px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.5);
+  }
+  .menu button { display: block; width: 100%; text-align: left; border: 0; background: none; padding: 8px 10px; }
+  .menu button:hover:not(:disabled) { background: var(--panel-2); }
+  .menu hr { border: 0; border-top: 1px solid var(--border); margin: 4px 0; }
+
+  .banner { margin: 8px 10px 0; padding: 8px 12px; border-radius: 6px; background: #3a2f0b; color: #f1d58a; }
+  .banner[hidden] { display: none; }
+
+  /* ---- tabs (narrow screens only) */
+  .tabs { display: flex; gap: 4px; padding: 6px 10px 0; }
+  .tabs button { border-radius: 6px 6px 0 0; border-bottom: 0; background: none; }
+  .tabs button.active { background: var(--panel); border-color: var(--border); }
+
+  main { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
+  body[data-tab=sonar] #settings, body[data-tab=settings] #sonar { display: none; }
+  @media (min-width: 960px) {
+    .tabs { display: none; }
+    main { grid-template-columns: minmax(0, 1fr) 380px; }
+    body[data-tab] #sonar, body[data-tab] #settings { display: flex; }
+    #settings { border-left: 1px solid var(--border); }
+  }
+
+  /* ---- sonar view */
+  #sonar { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 6px 10px 8px; gap: 6px; }
+  .readout { display: flex; align-items: center; }
+  #depthLabel { flex: 1; color: var(--accent); font-size: 52px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  #infoLabel { color: var(--muted); text-align: right; white-space: pre-line; }
+  .plots { flex: 1; min-height: 120px; display: flex; }
+  .plot { position: relative; min-width: 0; background: var(--plot-bg); border-radius: 4px; overflow: hidden; }
+  .plot canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #wfWrap { flex: 1; }
+  #ascanWrap { flex: 0 0 auto; width: 8%; min-width: 24px; }
+  #splitter { flex: 0 0 10px; cursor: col-resize; touch-action: none; position: relative; }
+  #splitter::after {
+    content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px; border-radius: 1px; background: var(--border);
+  }
+  #splitter:hover::after, #splitter.dragging::after { background: var(--accent-2); }
+  #splitter[hidden] { display: none; }
+  .actions { display: flex; gap: 8px; }
+  .actions button { flex: 1; min-height: 42px; font-size: 15px; }
+  #recBtn.recording { background: var(--rec); border-color: #c33; }
+
+  /* ---- settings */
+  #settings { display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; padding: 8px 10px 16px; gap: 10px; min-width: 0; }
+  fieldset { border: 1px solid var(--border); border-radius: 8px; margin: 0; padding: 8px 12px 10px; min-width: 0; }
+  legend { font-weight: 600; padding: 0 4px; }
+  .row { display: grid; grid-template-columns: minmax(110px, 40%) 1fr; align-items: center; gap: 8px; margin: 6px 0; }
+  .row > label { color: var(--text); }
+  .row .field { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .row .field > select, .row .field > input { flex: 1; width: 100%; }
+  .row .suffix { color: var(--muted); white-space: nowrap; }
+  .row[hidden] { display: none; }
+  .check { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
+  .hint { color: var(--muted); font-size: 12px; margin: 6px 0 0; }
+  .hint:empty { display: none; }
+  .btns { display: flex; gap: 8px; margin-top: 6px; }
+  .btns button { flex: 1; }
+  details > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+  details[open] > summary { margin-bottom: 8px; }
+  details > fieldset + fieldset { margin-top: 10px; }
+  .reg { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .reg input { width: 64px; }
+  #log {
+    margin: 0; height: 160px; overflow-y: auto; background: var(--panel); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px; font: 12px/1.4 ui-monospace, Menlo, Consolas, monospace; white-space: pre-wrap;
+  }
+
+  footer { display: flex; justify-content: space-between; gap: 12px; padding: 4px 10px; border-top: 1px solid var(--border); color: var(--muted); font-size: 12px; min-height: 26px; }
+  #statusMsg { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body data-tab="sonar">
+
+<header class="bar">
+  <span id="connDot" class="dot" title="Not connected">●</span>
+  <select id="portSelect" aria-label="Serial port"></select>
+  <button id="connectBtn" class="primary">Connect</button>
+  <div class="menu-wrap">
+    <button id="moreBtn" aria-haspopup="menu" aria-expanded="false" title="More">⋯</button>
+    <div id="moreMenu" class="menu" role="menu" hidden>
+      <button data-act="add" role="menuitem">Add serial device…</button>
+      <button data-act="replay" role="menuitem">Replay a recording…</button>
+      <hr>
+      <button data-act="fullscreen" role="menuitem">Full screen  (F)</button>
+    </div>
+  </div>
+  <input id="replayFile" type="file" accept=".oerec" hidden>
+</header>
+
+<div id="noSerial" class="banner" hidden>
+  This browser has no Web Serial support. Use Chrome, Edge or Opera on a desktop computer to connect a sonar.
+  You can still replay recordings.
+</div>
+
+<nav class="tabs">
+  <button data-tab="sonar" class="active">Sonar</button>
+  <button data-tab="settings">Settings</button>
+</nav>
+
+<main>
+  <section id="sonar">
+    <div class="readout">
+      <div id="depthLabel">---</div>
+      <div id="infoLabel"></div>
+    </div>
+    <div class="plots">
+      <div class="plot" id="wfWrap"><canvas id="wf"></canvas></div>
+      <div id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize current ping view"
+           title="Drag to resize · double-click to reset"></div>
+      <div class="plot" id="ascanWrap"><canvas id="ascan"></canvas></div>
+    </div>
+    <div class="actions">
+      <button id="startBtn">▶  Start</button>
+      <button id="recBtn">●  Record</button>
+    </div>
+  </section>
+
+  <section id="settings">
+    <div id="paramGroups"></div>
+
+    <fieldset>
+      <legend>Display</legend>
+      <div class="row"><label for="soundSpeed">Speed of sound</label>
+        <div class="field"><input id="soundSpeed" type="number" min="200" max="2000" step="1"><span class="suffix">m/s</span>
+          <select id="soundPreset" style="flex:0 1 92px;width:92px" aria-label="Speed of sound preset"><option value="">Preset…</option></select></div></div>
+      <div class="row"><label for="units">Units</label>
+        <div class="field"><select id="units"><option value="0">Meters</option><option value="1">Feet</option></select></div></div>
+      <div class="row"><label for="cmap">Colors</label><div class="field"><select id="cmap"></select></div></div>
+      <div class="row"><label for="levels">Contrast</label>
+        <div class="field"><select id="levels"><option value="0">Auto</option><option value="1">Fixed (0–255)</option></select></div></div>
+      <div class="row"><label for="historyRows">History</label>
+        <div class="field"><input id="historyRows" type="number" min="50" max="3000" step="1"><span class="suffix">pings</span></div></div>
+      <div class="row"><label for="smoothing" title="Median of the last N depth readings, for a calmer depth display">Depth smoothing</label>
+        <div class="field"><input id="smoothing" type="number" min="1" max="25" step="1"><span class="suffix" id="smoothingSuffix">pings</span></div></div>
+      <label class="check"><input id="showAscan" type="checkbox"> Show current ping next to the history</label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Chart plotter output (NMEA 0183)</legend>
+      <label class="check"><input id="nmeaCheck" type="checkbox"> Send depth to a serial port (SDDBT + SDDPT, once per second)</label>
+      <div class="row"><label for="nmeaBaud">Baud rate</label>
+        <div class="field"><select id="nmeaBaud"><option>4800</option><option>9600</option><option>38400</option><option>115200</option></select></div></div>
+      <p class="hint" id="nmeaHint"></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Device</legend>
+      <label class="check"><input id="autoconnect" type="checkbox"> Connect automatically when the sonar is plugged in</label>
+      <div class="row"><label for="baud" title="Must match UART_BAUD in the firmware">Baud rate</label>
+        <div class="field"><select id="baud"><option>1000000</option><option>2000000</option></select></div></div>
+      <div class="btns">
+        <button id="saveBtn" title="Store the current settings in the Arduino's EEPROM so they survive a power cycle">Save to device</button>
+        <button id="defaultsBtn">Restore defaults</button>
+      </div>
+      <p class="hint" id="deviceHint"></p>
+    </fieldset>
+
+    <details id="advanced">
+      <summary>Advanced</summary>
+      <fieldset>
+        <legend>TUSS4470 registers</legend>
+        <div id="advParams"></div>
+        <div class="reg">
+          <span>Reg</span><input id="regAddr" type="text" value="0x00" aria-label="Register address">
+          <span>=</span><input id="regVal" type="text" value="0x00" aria-label="Register value">
+          <button id="regReadBtn">Read</button><button id="regWriteBtn">Write</button>
+        </div>
+      </fieldset>
+      <fieldset>
+        <legend>Log</legend>
+        <pre id="log"></pre>
+      </fieldset>
+    </details>
+  </section>
+</main>
+
+<footer><span id="statusMsg"></span><span id="rateLabel"></span></footer>
+
+<script>
+'use strict';
+
+// =============================================================================
+// Protocol -- mirror of arduino/TUSS4470_arduino/protocol.h
+// =============================================================================
+const PROTO_VERSION = 2;
+const PKT_ECHO = 0x01, PKT_SETTINGS = 0x02, PKT_TEXT = 0x03, PKT_REG = 0x04;
+const CMD_GET_SETTINGS = 0x10, CMD_SET_PARAM = 0x11, CMD_SAVE = 0x12, CMD_DEFAULTS = 0x13,
+      CMD_PING_ONCE = 0x14, CMD_TUSS_WRITE = 0x15, CMD_TUSS_READ = 0x16;
+const DEVICE_PACKET_TYPES = new Set([PKT_ECHO, PKT_SETTINGS, PKT_TEXT, PKT_REG]);
+
+const PARAM_IDS = {
+  num_samples: 0, blindzone: 1, depth_mode: 2, sw_threshold: 3, tuss_threshold: 4, bpf_reg: 5,
+  lna_gain: 6, drive_freq: 7, burst_pulses: 8, adc_prescaler: 9, ping_interval: 10, streaming: 11, vdrv_reg: 12,
+};
+
+const SETTINGS_SIZE = 20;      // proto_version + Settings struct
+const ECHO_TRAILER_SIZE = 9;   // depth u16, temp i16, vdrv u16, seq u16, prescaler u8
+const DEPTH_NONE = 0xFFFF, TEMP_NONE = -32768, VDRV_NONE = 0xFFFF;
+const MAX_SAMPLES = 20000;
+const MAX_PAYLOAD = MAX_SAMPLES + ECHO_TRAILER_SIZE;
+
+const F_CPU = 16e6;
+const MAX_DRIVE_FREQ = 1_000_000;
+const ISR_BURST_MAX_FREQ = 100_000;   // above this the firmware sends the burst with interrupts off
+const DEPTH_MODES = [[0, 'TUSS threshold (OUT4)'], [1, 'Strongest echo'], [2, 'Software threshold']];
+
+/** Seconds per sample for a given ADC prescaler (13 ADC clocks per conversion). */
+const samplePeriod = prescaler => 13 * prescaler / F_CPU;
+
+/** Frequency Timer1 really produces (same rounding as applyDrive() in the firmware). */
+function actualDriveFreq(req) {
+  const period = Math.floor((F_CPU / 2 + Math.floor(req / 2)) / req);
+  return F_CPU / 2 / period;
+}
+
+function xor8(a, start, end) {
+  let x = 0;
+  for (let i = start; i < end; i++) x ^= a[i];
+  return x;
+}
+
+function buildPacket(type, payload = new Uint8Array(0)) {
+  const p = new Uint8Array(6 + payload.length);
+  p[0] = 0xAA; p[1] = 0x55; p[2] = type;
+  p[3] = payload.length & 0xFF; p[4] = payload.length >> 8;
+  p.set(payload, 5);
+  p[p.length - 1] = xor8(p, 2, p.length - 1);
+  return p;
+}
+
+/**
+ * Incremental parser. Feed any chunk of bytes, get complete valid packets back.
+ * On a bad header or checksum it drops one byte and searches for the next sync,
+ * so it recovers by itself from noise, partial frames or a device reset.
+ */
+class PacketParser {
+  constructor() {
+    this.buf = new Uint8Array(1 << 16);
+    this.start = 0;
+    this.end = 0;
+    this.ok = 0;
+    this.bad = 0;
+  }
+
+  _append(data) {
+    const len = this.end - this.start;
+    if (this.end + data.length > this.buf.length) {
+      if (len + data.length > this.buf.length) {
+        const nb = new Uint8Array(Math.max(this.buf.length * 2, len + data.length));
+        nb.set(this.buf.subarray(this.start, this.end));
+        this.buf = nb;
+      } else {
+        this.buf.copyWithin(0, this.start, this.end);
+      }
+      this.start = 0;
+      this.end = len;
+    }
+    this.buf.set(data, this.end);
+    this.end += data.length;
+  }
+
+  feed(data) {
+    this._append(data);
+    const out = [];
+    const b = this.buf;
+    for (;;) {
+      let i = this.start;
+      const last = this.end - 1;
+      while (i < last && !(b[i] === 0xAA && b[i + 1] === 0x55)) i++;
+      if (i >= last) {
+        // no sync: keep a trailing 0xAA, it may be the first half of the next sync
+        this.start = (this.end > this.start && b[this.end - 1] === 0xAA) ? this.end - 1 : this.end;
+        break;
+      }
+      this.start = i;
+      if (this.end - i < 5) break;
+      const type = b[i + 2];
+      const plen = b[i + 3] | (b[i + 4] << 8);
+      if (!DEVICE_PACKET_TYPES.has(type) || plen > MAX_PAYLOAD) { this.start++; this.bad++; continue; }
+      const total = 6 + plen;
+      if (this.end - i < total) break;
+      if (xor8(b, i + 2, i + total - 1) !== b[i + total - 1]) { this.start++; this.bad++; continue; }
+      const raw = b.slice(i, i + total);
+      this.start = i + total;
+      this.ok++;
+      out.push({ type, payload: raw.subarray(5, total - 1), raw });
+    }
+    if (this.start === this.end) this.start = this.end = 0;
+    return out;
+  }
+}
+
+function decodeEcho(p) {
+  const n = p.length - ECHO_TRAILER_SIZE;
+  if (n <= 0) return null;
+  const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  const depth = dv.getUint16(n, true), temp = dv.getInt16(n + 2, true), vdrv = dv.getUint16(n + 4, true);
+  const seq = dv.getUint16(n + 6, true), presc = dv.getUint8(n + 8);
+  return {
+    samples: p.subarray(0, n),
+    depthIndex: depth === DEPTH_NONE || depth >= n ? null : depth,
+    temperature: temp === TEMP_NONE ? null : temp / 100,
+    driveVoltage: vdrv === VDRV_NONE ? null : vdrv / 100,
+    seq,
+    sampleTime: samplePeriod(presc || 16),
+  };
+}
+
+function decodeSettings(p) {
+  if (p.length !== SETTINGS_SIZE) return null;
+  const dv = new DataView(p.buffer, p.byteOffset, p.byteLength);
+  return {
+    proto: p[0], num_samples: dv.getUint16(1, true), blindzone: dv.getUint16(3, true),
+    drive_freq: dv.getUint32(5, true), ping_interval: dv.getUint16(9, true),
+    burst_pulses: p[11], depth_mode: p[12], sw_threshold: p[13], tuss_threshold: p[14],
+    bpf_reg: p[15], lna_gain: p[16], vdrv_reg: p[17], adc_prescaler: p[18], streaming: p[19],
+  };
+}
+
+// =============================================================================
+// Recording / replay file format (same as the Python app)
+//   magic, then per packet: timestamp f64 LE, length u32 LE, raw packet bytes
+// =============================================================================
+const REC_MAGIC = new Uint8Array([0x4F, 0x45, 0x52, 0x45, 0x43, 0x32, 0x0A, 0x00]); // "OEREC2\n\0"
+
+class Recorder {
+  constructor() {
+    this.chunks = [REC_MAGIC];
+    this.packets = 0;
+    this.bytes = REC_MAGIC.length;
+    this.started = Date.now();
+  }
+  write(raw) {
+    const h = new Uint8Array(12);
+    const dv = new DataView(h.buffer);
+    dv.setFloat64(0, Date.now() / 1000, true);
+    dv.setUint32(8, raw.length, true);
+    this.chunks.push(h, raw);
+    this.packets++;
+    this.bytes += 12 + raw.length;
+  }
+  blob() { return new Blob(this.chunks, { type: 'application/octet-stream' }); }
+}
+
+// =============================================================================
+// Device links
+// =============================================================================
+/** Base class: packet parsing, command queue with reply handshake, recording. */
+class DeviceLink {
+  static MAX_ATTEMPTS = 3;  // a command can lose bytes if it arrives during an interrupts-off burst
+
+  constructor() {
+    this.h = null;            // handlers {echo, settings, register, message, state}, set by the app
+    this.queue = [];
+    this.pending = null;      // {pkt, sentAt, attempts} of the command awaiting its reply
+    this.device = null;       // last settings seen, to size the reply timeout
+    this.recorder = null;
+    this.parser = new PacketParser();
+    this.gotSettings = false;
+    this.running = true;
+    this.timer = null;
+  }
+
+  start() { this.timer = setInterval(() => this._service(), 20); }
+  close() { this.running = false; clearInterval(this.timer); }
+
+  send(type, payload, expectReply = true) {
+    this.queue.push({ pkt: buildPacket(type, payload), expectReply });
+    this._service();
+  }
+  requestSettings() { this.send(CMD_GET_SETTINGS); }
+  setParam(name, value) {
+    const p = new Uint8Array(5);
+    p[0] = PARAM_IDS[name];
+    new DataView(p.buffer).setUint32(1, value >>> 0, true);
+    this.send(CMD_SET_PARAM, p);
+  }
+  saveSettings() { this.send(CMD_SAVE); }
+  loadDefaults() { this.send(CMD_DEFAULTS); }
+  pingOnce() { this.send(CMD_PING_ONCE, undefined, false); }
+  tussWrite(addr, value) { this.send(CMD_TUSS_WRITE, new Uint8Array([addr & 0x3F, value & 0xFF])); }
+  tussRead(addr) { this.send(CMD_TUSS_READ, new Uint8Array([addr & 0x3F])); }
+
+  _write(_data) { throw new Error('not implemented'); }
+
+  /** The device answers after the ping in progress, so allow one full ping + margin (seconds). */
+  _replyTimeout() {
+    const s = this.device;
+    const ping = s ? s.num_samples * samplePeriod(s.adc_prescaler) : 2.1;  // 2.1 s = longest ping
+    return ping + 0.5;
+  }
+
+  /** Send queued commands one at a time and wait for the reply before the next one,
+   *  so the device's small receive buffer can never overflow. Retries lost commands. */
+  _service() {
+    if (!this.running) return;
+    const now = performance.now() / 1000;
+    if (this.pending) {
+      const { pkt, sentAt, attempts } = this.pending;
+      if (now - sentAt < this._replyTimeout()) return;
+      if (attempts < DeviceLink.MAX_ATTEMPTS) {
+        this._write(pkt);
+        this.pending = { pkt, sentAt: now, attempts: attempts + 1 };
+        return;
+      }
+      this.h.message('No reply from device (command dropped after retries)');
+      this.pending = null;
+    }
+    const c = this.queue.shift();
+    if (!c) return;
+    if (this._write(c.pkt) && c.expectReply) this.pending = { pkt: c.pkt, sentAt: now, attempts: 1 };
+  }
+
+  _feed(data) {
+    for (const { type, payload, raw } of this.parser.feed(data)) {
+      if (this.recorder) this.recorder.write(raw);
+      if (type === PKT_ECHO) {
+        const f = decodeEcho(payload);
+        if (f) this.h.echo(f);
+        continue;
+      }
+      this.pending = null;  // any non-echo packet answers the pending command
+      if (type === PKT_SETTINGS) {
+        const s = decodeSettings(payload);
+        if (!s) this.h.message('Unexpected settings packet size -- firmware/interface mismatch?');
+        else if (s.proto !== PROTO_VERSION) this.h.message(`Firmware speaks protocol v${s.proto}, interface expects v${PROTO_VERSION}`);
+        else { this.gotSettings = true; this.device = s; this.h.settings(s); }
+      } else if (type === PKT_TEXT) {
+        this.h.message('Device: ' + new TextDecoder('ascii').decode(payload));
+      } else if (type === PKT_REG && payload.length === 2) {
+        this.h.register(payload[0], payload[1]);
+      }
+    }
+  }
+}
+
+class SerialLink extends DeviceLink {
+  constructor(port, baud) {
+    super();
+    this.port = port;
+    this.baud = baud;
+    this.writer = null;
+    this.reader = null;
+    this.done = null;
+  }
+
+  _write(data) {
+    if (!this.writer) return false;
+    this.writer.write(data).catch(e => this.running && this.h.message('Serial write failed: ' + e.message));
+    return true;
+  }
+
+  start() {
+    super.start();
+    this.done = this._run();
+  }
+
+  async _run() {
+    try {
+      // a big receive buffer: at 1 Mbaud the default 255 bytes overflow between reads
+      await this.port.open({ baudRate: this.baud, bufferSize: 1 << 16 });
+    } catch (e) {
+      super.close();
+      this.h.state(false, 'Could not open port: ' + e.message);
+      return;
+    }
+    // Drop DTR/RTS. The browser raises them when opening, which usually reboots the Uno;
+    // the reply-timeout retry of the first settings request covers the bootloader window.
+    try { await this.port.setSignals({ dataTerminalReady: false, requestToSend: false }); } catch (_) { /* optional */ }
+    if (!this.running) { await this.port.close().catch(() => {}); return; }
+
+    this.writer = this.port.writable.getWriter();
+    this.h.state(true, `${portLabel(this.port)} @ ${this.baud / 1000} kbaud`);
+    this.requestSettings();
+
+    while (this.running && this.port.readable) {
+      this.reader = this.port.readable.getReader();
+      try {
+        for (;;) {
+          const { value, done } = await this.reader.read();
+          if (done) break;
+          if (value && value.length) this._feed(value);
+        }
+      } catch (e) {
+        // framing / overrun errors are recoverable: port.readable is replaced and we read on.
+        // When the device is unplugged port.readable becomes null and the loop ends.
+        if (this.running && this.port.readable) this.h.message('Serial read error: ' + e.message);
+      } finally {
+        try { this.reader.releaseLock(); } catch (_) { /* already released */ }
+        this.reader = null;
+      }
+    }
+    const lost = this.running;
+    super.close();
+    try { this.writer.releaseLock(); } catch (_) { /* ignore */ }
+    this.writer = null;
+    try { await this.port.close(); } catch (_) { /* already closed / unplugged */ }
+    this.h.state(false, lost ? 'Serial connection lost (unplugged?)' : 'Disconnected');
+  }
+
+  async close() {
+    this.running = false;
+    clearInterval(this.timer);
+    if (this.reader) { try { await this.reader.cancel(); } catch (_) { /* ignore */ } }
+    if (this.done) await this.done;
+  }
+}
+
+/** Plays back a recording in real time. Commands are ignored. */
+class ReplayLink extends DeviceLink {
+  constructor(file) {
+    super();
+    this.file = file;
+  }
+
+  _write() { this.h.message('Replay: commands are ignored'); return false; }
+
+  start() {
+    super.start();
+    this._run();
+  }
+
+  async _run() {
+    let buf;
+    try { buf = new Uint8Array(await this.file.arrayBuffer()); }
+    catch (e) { super.close(); this.h.state(false, 'Replay error: ' + e.message); return; }
+    if (buf.length < REC_MAGIC.length || REC_MAGIC.some((v, i) => buf[i] !== v)) {
+      super.close();
+      this.h.state(false, 'Not an Open Echo recording');
+      return;
+    }
+    this.h.state(true, 'Replay ' + (this.file.name || 'recording'));
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let pos = REC_MAGIC.length, prevTs = null;
+    while (this.running && pos + 12 <= buf.length) {
+      const ts = dv.getFloat64(pos, true), len = dv.getUint32(pos + 8, true);
+      pos += 12;
+      if (pos + len > buf.length) break;
+      const raw = buf.subarray(pos, pos + len);
+      pos += len;
+      if (prevTs !== null) await sleep(Math.min(Math.max(ts - prevTs, 0), 1) * 1000);
+      prevTs = ts;
+      if (!this.running) return;
+      this._feed(raw);
+    }
+    if (!this.running) return;
+    super.close();
+    this.h.state(false, 'Replay finished');
+  }
+}
+
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// =============================================================================
+// NMEA 0183 output on a second serial port
+// =============================================================================
+function nmea(body) {
+  let chk = 0;
+  for (let i = 0; i < body.length; i++) chk ^= body.charCodeAt(i);
+  return `$${body}*${chk.toString(16).toUpperCase().padStart(2, '0')}\r\n`;
+}
+
+class NmeaSerialOut {
+  async open(port, baud) {
+    await port.open({ baudRate: baud });
+    this.port = port;
+    this.writer = port.writable.getWriter();
+  }
+  sendDepth(depthM) {
+    const ft = depthM * 3.28084, fa = depthM * 0.546807;
+    const data = nmea(`SDDBT,${ft.toFixed(1)},f,${depthM.toFixed(2)},M,${fa.toFixed(1)},F`) + nmea(`SDDPT,${depthM.toFixed(2)},0.0`);
+    this.writer.write(new TextEncoder().encode(data)).catch(() => {});
+  }
+  async close() {
+    try { this.writer.releaseLock(); } catch (_) { /* ignore */ }
+    try { await this.port.close(); } catch (_) { /* ignore */ }
+  }
+}
+
+// =============================================================================
+// Serial port naming
+// =============================================================================
+// USB vendor ids of Arduinos and common USB-serial chips
+const VENDOR_NAMES = { 0x2341: 'Arduino', 0x2A03: 'Arduino', 0x1A86: 'CH340', 0x0403: 'FTDI', 0x10C4: 'CP210x', 0x239A: 'Adafruit' };
+const hex4 = v => v.toString(16).toUpperCase().padStart(4, '0');
+
+function portKey(port) {
+  const i = port.getInfo();
+  return i.usbVendorId != null ? `${hex4(i.usbVendorId)}:${hex4(i.usbProductId)}` : 'serial';
+}
+function portLabel(port) {
+  const i = port.getInfo();
+  if (i.usbVendorId == null) return 'Serial port';
+  const name = VENDOR_NAMES[i.usbVendorId] || 'USB serial';
+  return `${name} (${portKey(port)})`;
+}
+const isLikelySonar = port => port.getInfo().usbVendorId in VENDOR_NAMES;
+
+// =============================================================================
+// Settings definitions
+// =============================================================================
+const BPF_PRESETS = [[0x00, '40 kHz'], [0x09, '68 kHz'], [0x10, '100 kHz'], [0x18, '151 kHz'], [0x1E, '200 kHz']];
+const BPF_FREQ = { 0x00: 40000, 0x09: 68000, 0x10: 100000, 0x18: 151000, 0x1E: 200000 };
+// ECHO_INT_CONFIG (0x17): bit 4 = comparator on, bits 3..0 = level; 0.4 V + 0.04 V/step (VOUT_SCALE_SEL = 0)
+const TUSS_THRESHOLDS = [...Array(16).keys()].map(l => [0x10 | l, `${(0.4 + 0.04 * l).toFixed(2)} V`]).concat([[0x00, 'Off']]);
+
+// name: [label, kind, range/options, suffix, tooltip]
+const PARAMS = {
+  num_samples: ['Samples per ping', 'int', [100, MAX_SAMPLES], '', 'More samples = more range, but fewer pings per second.'],
+  adc_prescaler: ['Sample period', 'choice', [[16, '13 µs  (finest)'], [32, '26 µs'], [64, '52 µs'], [128, '104 µs  (longest range)']], '',
+    'Time between samples. Longer = more range for the same number of samples.'],
+  blindzone: ['Blind zone', 'int', [0, MAX_SAMPLES - 1], 'samples', 'Bottom detection ignores echoes before this sample (transducer ringing).'],
+  ping_interval: ['Pause between pings', 'int', [0, 5000], 'ms', 'Idle time after each ping.'],
+  drive_freq: ['Frequency', 'int', [20000, MAX_DRIVE_FREQ], 'Hz', 'Transducer frequency. Rounded to the nearest value the timer can make (shown below).'],
+  burst_pulses: ['Pulses per burst', 'int', [1, 63], '', 'More pulses = stronger echo, but longer ringing (bigger blind zone).'],
+  bpf_reg: ['Band-pass filter', 'choice', BPF_PRESETS, '', 'TUSS4470 receive filter (register 0x10). Should match the transducer frequency.'],
+  lna_gain: ['Amplifier gain', 'choice', [[1, '10 V/V'], [3, '12.5 V/V'], [0, '15 V/V'], [2, '20 V/V']], '', 'TUSS4470 low-noise amplifier gain (register 0x13).'],
+  depth_mode: ['Method', 'choice', DEPTH_MODES, '',
+    'TUSS threshold: first comparator edge (OUT4) after the blind zone.\nStrongest echo: largest sample after the blind zone.\n' +
+    'Software threshold: first sample at or above the threshold after the blind zone.'],
+  tuss_threshold: ['Threshold', 'choice', TUSS_THRESHOLDS, '', 'TUSS4470 comparator level on the filtered signal (register 0x17).'],
+  sw_threshold: ['Threshold', 'int', [0, 255], '', 'Sample value (0-255) that counts as the bottom.'],
+  vdrv_reg: ['VDRV_CTRL (0x16)', 'hex', [0, 255], '', 'Raw TUSS4470 register value, see datasheet.'],
+};
+const GROUPS = [
+  ['Range', ['num_samples', 'adc_prescaler', 'blindzone', 'ping_interval']],
+  ['Transmit', ['drive_freq', 'burst_pulses']],
+  ['Receive', ['bpf_reg', 'lna_gain']],
+  ['Bottom detection', ['depth_mode', 'tuss_threshold', 'sw_threshold']],
+];
+const APPLY_ORDER = Object.keys(PARAM_IDS).filter(n => n in PARAMS);  // num_samples before blindzone
+
+const SOUND_PRESETS = [['Fresh water', 1481], ['Sea water', 1500], ['Air (20 °C)', 343]];
+const M_TO_FT = 3.28084;
+
+// pyqtgraph gradient presets, so the colours match the desktop app
+const CMAPS = {
+  cyclic:   { hsv: true, stops: [[0, [255, 0, 4]], [1, [255, 0, 0]]] },
+  viridis:  { stops: [[0, [68, 1, 84]], [0.25, [58, 82, 139]], [0.5, [32, 144, 140]], [0.75, [94, 201, 97]], [1, [253, 231, 36]]] },
+  plasma:   { stops: [[0, [12, 7, 134]], [0.25, [126, 3, 167]], [0.5, [203, 71, 119]], [0.75, [248, 149, 64]], [1, [239, 248, 33]]] },
+  inferno:  { stops: [[0, [0, 0, 3]], [0.25, [87, 15, 109]], [0.5, [187, 55, 84]], [0.75, [249, 142, 8]], [1, [252, 254, 164]]] },
+  magma:    { stops: [[0, [0, 0, 3]], [0.25, [80, 18, 123]], [0.5, [182, 54, 121]], [0.75, [251, 136, 97]], [1, [251, 252, 191]]] },
+  thermal:  { stops: [[0, [0, 0, 0]], [0.3333, [185, 0, 0]], [0.6666, [255, 220, 0]], [1, [255, 255, 255]]] },
+  flame:    { stops: [[0, [0, 0, 0]], [0.2, [7, 0, 220]], [0.5, [236, 0, 134]], [0.8, [246, 246, 0]], [1, [255, 255, 255]]] },
+  yellowy:  { stops: [[0, [0, 0, 0]], [0.2329, [32, 0, 129]], [0.5258, [115, 15, 255]], [0.8363, [255, 255, 0]], [1, [255, 255, 255]]] },
+  bipolar:  { stops: [[0, [0, 255, 255]], [0.25, [0, 0, 255]], [0.5, [0, 0, 0]], [0.75, [255, 0, 0]], [1, [255, 255, 0]]] },
+  spectrum: { hsv: true, stops: [[0, [255, 0, 0]], [1, [255, 0, 255]]] },
+  greyclip: { stops: [[0, [0, 0, 0]], [0.99, [255, 255, 255]], [1, [255, 0, 0]]] },
+  grey:     { stops: [[0, [0, 0, 0]], [1, [255, 255, 255]]] },
+};
+
+function rgb2hsv([r, g, b]) {
+  r /= 255; g /= 255; b /= 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), d = mx - mn;
+  let h = 0;
+  if (d) h = mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  h = ((h * 60) + 360) % 360;
+  return [h, mx ? d / mx : 0, mx];
+}
+function hsv2rgb(h, s, v) {
+  const f = n => { const k = (n + h / 60) % 6; return v - v * s * Math.max(0, Math.min(k, 4 - k, 1)); };
+  return [f(5) * 255, f(3) * 255, f(1) * 255];
+}
+
+/** 256-entry colour table as 32-bit RGBA pixels (little-endian ImageData layout). */
+function makeLut(name) {
+  const cm = CMAPS[name] || CMAPS.grey;
+  const stops = cm.stops.map(([x, c]) => [x, cm.hsv ? rgb2hsv(c) : c]);
+  const lut = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    const x = i / 255;
+    let j = 0;
+    while (j < stops.length - 2 && x > stops[j + 1][0]) j++;
+    const [x0, a] = stops[j], [x1, b] = stops[j + 1];
+    const t = x1 > x0 ? Math.min(Math.max((x - x0) / (x1 - x0), 0), 1) : 0;
+    let c = a.map((v, k) => v + (b[k] - v) * t);
+    if (cm.hsv) c = hsv2rgb(c[0], c[1], c[2]);
+    lut[i] = (255 << 24) | (Math.round(c[2]) << 16) | (Math.round(c[1]) << 8) | Math.round(c[0]);
+  }
+  return lut;
+}
+
+// =============================================================================
+// Small helpers
+// =============================================================================
+const $ = id => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+const hex2 = v => '0x' + v.toString(16).toUpperCase().padStart(2, '0');
+const median = a => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+
+const store = {
+  get(key, def) {
+    try { const v = localStorage.getItem('openecho.' + key); return v === null ? def : JSON.parse(v); }
+    catch (_) { return def; }
+  },
+  set(key, val) { try { localStorage.setItem('openecho.' + key, JSON.stringify(val)); } catch (_) { /* private mode */ } },
+};
+
+function parseHex(text, lo, hi) {
+  const m = /^\s*(?:0x)?([0-9a-f]{1,4})\s*$/i.exec(text);
+  return m ? clamp(parseInt(m[1], 16), lo, hi) : null;
+}
+
+function makeParamWidget(kind, opts) {
+  let w;
+  if (kind === 'choice') {
+    w = document.createElement('select');
+    for (const [value, text] of opts) w.add(new Option(text, String(value)));
+  } else {
+    w = document.createElement('input');
+    w.type = kind === 'hex' ? 'text' : 'number';
+    w.min = opts[0]; w.max = opts[1];
+    if (kind === 'int') w.step = 1;
+  }
+  w.dataset.kind = kind;
+  return w;
+}
+
+function widgetValue(w) {
+  if (w.dataset.kind === 'choice') return Number(w.value);
+  const lo = Number(w.min), hi = Number(w.max), last = Number(w.dataset.last ?? lo);
+  if (w.dataset.kind === 'hex') { const v = parseHex(w.value, lo, hi); return v === null ? last : v; }
+  const v = parseInt(w.value, 10);
+  return Number.isNaN(v) ? clamp(last, lo, hi) : clamp(v, lo, hi);
+}
+
+function setWidgetValue(w, v) {
+  if (w.dataset.kind === 'choice') {
+    if (![...w.options].some(o => Number(o.value) === v)) w.add(new Option(`${hex2(v)} (custom)`, String(v)));
+    w.value = String(v);
+  } else {
+    w.value = w.dataset.kind === 'hex' ? hex2(v) : String(v);
+  }
+  w.dataset.last = v;
+}
+
+// =============================================================================
+// App state
+// =============================================================================
+const S = {
+  link: null,
+  dev: null,            // settings currently active on the device
+  saved: null,          // settings stored in EEPROM (as far as we know)
+  firmware: '',
+  recorder: null,
+  nmeaOut: null,
+  lastNmea: 0,
+
+  // history ring buffer: cap columns (pings) x n samples
+  n: 0,
+  sampleTime: samplePeriod(16),
+  hist: null, cap: 0, head: 0, filled: 0,
+  bin: null, binH: 0, binStart: null,       // history max-binned to the plot's pixel height
+  latest: null,
+  depthM: null,
+  depthWin: [],
+  dirty: false,
+
+  frames: 0, dropped: 0, lastSeq: null, lastOk: 0, lastBad: 0,
+  ports: [],
+  manualDisconnect: false,
+  pauseUntil: 0,
+  lut: makeLut('cyclic'),
+};
+
+const hasSerial = 'serial' in navigator;
+const widgets = {};   // param name -> input/select
+const rows = {};      // param name -> row element
+const hints = {};     // group title -> hint element
+
+// =============================================================================
+// UI construction
+// =============================================================================
+function addParam(container, name) {
+  const [label, kind, opts, suffix, tip] = PARAMS[name];
+  const row = document.createElement('div');
+  row.className = 'row';
+  row.title = tip;
+  const id = 'p_' + name;
+  const lbl = document.createElement('label');
+  lbl.htmlFor = id;
+  lbl.textContent = label;
+  const field = document.createElement('div');
+  field.className = 'field';
+  const w = makeParamWidget(kind, opts);
+  w.id = id;
+  w.addEventListener('change', () => { setWidgetValue(w, widgetValue(w)); onParamEdited(); });
+  field.append(w);
+  if (suffix) { const s = document.createElement('span'); s.className = 'suffix'; s.textContent = suffix; field.append(s); }
+  row.append(lbl, field);
+  container.append(row);
+  widgets[name] = w;
+  rows[name] = row;
+  setWidgetValue(w, kind === 'choice' ? opts[0][0] : opts[0]);
+}
+
+function buildSettings() {
+  const root = $('paramGroups');
+  root.style.display = 'contents';
+  for (const [title, names] of GROUPS) {
+    const fs = document.createElement('fieldset');
+    const lg = document.createElement('legend');
+    lg.textContent = title;
+    fs.append(lg);
+    for (const n of names) addParam(fs, n);
+    const p = document.createElement('p');
+    p.className = 'hint';
+    fs.append(p);
+    hints[title] = p;
+    root.append(fs);
+  }
+  addParam($('advParams'), 'vdrv_reg');
+  setWidgetValue(widgets.depth_mode, 1);  // shown until a device reports its settings (DEFAULT_DEPTH_MODE)
+
+  for (const [text, val] of SOUND_PRESETS) $('soundPreset').add(new Option(`${text} (${val})`, String(val)));
+  for (const name of Object.keys(CMAPS)) $('cmap').add(new Option(name, name));
+}
+
+function loadUiSettings() {
+  $('soundSpeed').value = store.get('sound_speed', 1440);
+  $('units').value = String(store.get('units', 0));
+  $('historyRows').value = store.get('history_rows', 300);
+  $('cmap').value = store.get('cmap', 'cyclic');
+  if (!$('cmap').value) $('cmap').value = 'cyclic';
+  S.lut = makeLut($('cmap').value);
+  $('levels').value = String(store.get('levels', 0));
+  $('smoothing').value = store.get('smoothing', 1);
+  $('showAscan').checked = store.get('show_ascan', true);
+  $('ascanWrap').hidden = $('splitter').hidden = !$('showAscan').checked;
+  setAscanFrac(store.get('ascan_frac', ASCAN_FRAC_DEFAULT));
+  $('autoconnect').checked = store.get('autoconnect', true);
+  $('baud').value = String(store.get('baud', 1000000));
+  $('nmeaBaud').value = String(store.get('nmea_baud', 4800));
+  updateSmoothingSuffix();
+}
+
+const numberValue = (id) => {
+  const el = $(id), lo = Number(el.min), hi = Number(el.max);
+  const v = parseInt(el.value, 10);
+  return Number.isNaN(v) ? lo : clamp(v, lo, hi);
+};
+const soundSpeed = () => numberValue('soundSpeed');
+const historyRows = () => numberValue('historyRows');
+const smoothing = () => numberValue('smoothing');
+const units = () => ($('units').value === '1' ? ['ft', M_TO_FT] : ['m', 1]);
+
+// width of the current-ping view as a fraction of the plot area
+const ASCAN_FRAC_DEFAULT = 0.085, ASCAN_FRAC_MIN = 0.03, ASCAN_FRAC_MAX = 0.6;
+
+function setAscanFrac(frac) {
+  const f = clamp(Number(frac) || ASCAN_FRAC_DEFAULT, ASCAN_FRAC_MIN, ASCAN_FRAC_MAX);
+  $('ascanWrap').style.width = (f * 100).toFixed(2) + '%';
+  return f;
+}
+
+function wireSplitter() {
+  const sp = $('splitter'), plots = sp.parentElement;
+  let frac = null;
+  const fracAt = clientX => {
+    const r = plots.getBoundingClientRect();
+    return (r.right - clientX - sp.offsetWidth / 2) / r.width;
+  };
+  sp.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    sp.setPointerCapture(e.pointerId);
+    sp.classList.add('dragging');
+    frac = setAscanFrac(fracAt(e.clientX));
+  });
+  sp.addEventListener('pointermove', e => {
+    if (frac !== null) frac = setAscanFrac(fracAt(e.clientX));
+  });
+  const end = () => {
+    if (frac === null) return;
+    store.set('ascan_frac', frac);
+    frac = null;
+    sp.classList.remove('dragging');
+  };
+  sp.addEventListener('pointerup', end);
+  sp.addEventListener('pointercancel', end);
+  sp.addEventListener('dblclick', () => store.set('ascan_frac', setAscanFrac(ASCAN_FRAC_DEFAULT)));
+}
+
+function updateSmoothingSuffix() {
+  $('smoothingSuffix').textContent = smoothing() <= 1 ? 'pings (off)' : 'pings';
+}
+
+function wireUi() {
+  $('connectBtn').addEventListener('click', toggleConnection);
+  $('startBtn').addEventListener('click', toggleStreaming);
+  $('recBtn').addEventListener('click', toggleRecording);
+  $('saveBtn').addEventListener('click', saveToDevice);
+  $('defaultsBtn').addEventListener('click', restoreDefaults);
+  $('regReadBtn').addEventListener('click', () => {
+    const a = parseHex($('regAddr').value, 0, 0x3F);
+    if (S.link && a !== null) S.link.tussRead(a);
+  });
+  $('regWriteBtn').addEventListener('click', () => {
+    const a = parseHex($('regAddr').value, 0, 0x3F), v = parseHex($('regVal').value, 0, 0xFF);
+    if (S.link && a !== null && v !== null) S.link.tussWrite(a, v);
+  });
+  for (const id of ['regAddr', 'regVal']) {
+    $(id).addEventListener('change', e => {
+      const v = parseHex(e.target.value, 0, id === 'regAddr' ? 0x3F : 0xFF);
+      e.target.value = hex2(v ?? 0);
+    });
+  }
+
+  // tabs (narrow screens)
+  for (const b of document.querySelectorAll('.tabs button')) {
+    b.addEventListener('click', () => {
+      document.body.dataset.tab = b.dataset.tab;
+      for (const o of document.querySelectorAll('.tabs button')) o.classList.toggle('active', o === b);
+    });
+  }
+
+  // more menu
+  const menu = $('moreMenu'), more = $('moreBtn');
+  const closeMenu = () => { menu.hidden = true; more.setAttribute('aria-expanded', 'false'); };
+  more.addEventListener('click', e => {
+    e.stopPropagation();
+    menu.hidden = !menu.hidden;
+    more.setAttribute('aria-expanded', String(!menu.hidden));
+  });
+  document.addEventListener('click', closeMenu);
+  menu.querySelector('[data-act=add]').disabled = !hasSerial;
+  menu.addEventListener('click', e => {
+    const act = e.target.dataset && e.target.dataset.act;
+    if (act === 'add') addDevice(true);
+    else if (act === 'replay') $('replayFile').click();
+    else if (act === 'fullscreen') toggleFullscreen();
+  });
+  $('replayFile').addEventListener('change', e => {
+    const f = e.target.files[0];
+    e.target.value = '';
+    if (f) connectReplay(f);
+  });
+
+  // display settings
+  $('soundSpeed').addEventListener('change', () => { $('soundSpeed').value = soundSpeed(); store.set('sound_speed', soundSpeed()); geometryChanged(); });
+  $('soundPreset').addEventListener('change', e => {
+    if (e.target.value) { $('soundSpeed').value = e.target.value; store.set('sound_speed', soundSpeed()); geometryChanged(); }
+    e.target.value = '';
+  });
+  $('units').addEventListener('change', () => { store.set('units', Number($('units').value)); geometryChanged(); });
+  $('cmap').addEventListener('change', () => { S.lut = makeLut($('cmap').value); store.set('cmap', $('cmap').value); S.dirty = true; });
+  $('levels').addEventListener('change', () => { store.set('levels', Number($('levels').value)); S.dirty = true; });
+  $('historyRows').addEventListener('change', () => { $('historyRows').value = historyRows(); store.set('history_rows', historyRows()); resetHistory(); });
+  $('smoothing').addEventListener('change', () => {
+    $('smoothing').value = smoothing();
+    store.set('smoothing', smoothing());
+    S.depthWin = S.depthWin.slice(-smoothing());
+    updateSmoothingSuffix();
+  });
+  $('showAscan').addEventListener('change', () => {
+    $('ascanWrap').hidden = $('splitter').hidden = !$('showAscan').checked;
+    store.set('show_ascan', $('showAscan').checked);
+    S.dirty = true;
+  });
+  $('autoconnect').addEventListener('change', () => store.set('autoconnect', $('autoconnect').checked));
+  $('baud').addEventListener('change', () => store.set('baud', Number($('baud').value)));
+  $('nmeaBaud').addEventListener('change', () => store.set('nmea_baud', Number($('nmeaBaud').value)));
+  $('nmeaCheck').addEventListener('change', toggleNmea);
+  $('nmeaCheck').disabled = !hasSerial;
+
+  document.addEventListener('keydown', onKey);
+  window.addEventListener('beforeunload', e => { if (S.recorder) { e.preventDefault(); e.returnValue = ''; } });
+
+  for (const wrap of ['wfWrap', 'ascanWrap']) new ResizeObserver(() => { sizeCanvases(); S.dirty = true; }).observe($(wrap));
+}
+
+// =============================================================================
+// Connection
+// =============================================================================
+async function refreshPorts() {
+  if (!hasSerial) return;
+  S.ports = await navigator.serial.getPorts();
+  const sel = $('portSelect');
+  const prev = sel.selectedIndex >= 0 ? S.ports.indexOf(sel._ports?.[sel.selectedIndex]) : -1;
+  sel.innerHTML = '';
+  sel._ports = S.ports;
+  const counts = {};
+  for (const p of S.ports) {
+    let label = portLabel(p);
+    counts[label] = (counts[label] || 0) + 1;
+    if (counts[label] > 1) label += ` #${counts[label]}`;
+    sel.add(new Option(label));
+  }
+  if (!S.ports.length) {
+    sel.add(new Option('No device yet — press Connect'));
+    sel.disabled = true;
+  } else {
+    const remembered = store.get('serial_port', '');
+    let i = prev >= 0 ? prev : S.ports.findIndex(p => portKey(p) === remembered);
+    sel.selectedIndex = i >= 0 ? i : 0;
+  }
+  updateControls();
+}
+
+const selectedPort = () => {
+  const sel = $('portSelect');
+  return sel._ports && sel.selectedIndex >= 0 ? sel._ports[sel.selectedIndex] || null : null;
+};
+
+/** Ask the browser for a new port (needs a click). Returns the chosen port or null. */
+async function addDevice(connectAfter) {
+  try {
+    const port = await navigator.serial.requestPort();
+    await refreshPorts();
+    $('portSelect').selectedIndex = S.ports.indexOf(port);
+    if (connectAfter && !S.link) { S.manualDisconnect = false; await connectSerial(port); }
+    return port;
+  } catch (_) {
+    return null;  // user cancelled the chooser
+  }
+}
+
+async function autoConnect() {
+  if (!hasSerial || S.link || !$('autoconnect').checked || S.manualDisconnect || performance.now() < S.pauseUntil) return;
+  await refreshPorts();
+  if (S.link) return;
+  const remembered = store.get('serial_port', '');
+  const target = S.ports.find(p => portKey(p) === remembered) || S.ports.find(isLikelySonar);
+  if (target) {
+    $('portSelect').selectedIndex = S.ports.indexOf(target);
+    await connectSerial(target);
+  }
+}
+
+async function toggleConnection() {
+  if (S.link) {
+    S.manualDisconnect = true;
+    await stopLink();
+    return;
+  }
+  S.manualDisconnect = false;
+  const port = selectedPort();
+  if (port) await connectSerial(port);
+  else if (hasSerial) await addDevice(true);
+}
+
+async function connectSerial(port) {
+  store.set('serial_port', portKey(port));
+  await startLink(new SerialLink(port, Number($('baud').value)));
+}
+
+async function connectReplay(file) {
+  S.manualDisconnect = true;  // don't let auto-connect take over
+  await startLink(new ReplayLink(file));
+}
+
+async function startLink(link) {
+  await stopLink();
+  S.link = link;
+  const live = () => S.link === link;
+  link.h = {
+    echo: f => live() && onEcho(f),
+    settings: s => live() && onSettings(s),
+    register: (a, v) => live() && onRegister(a, v),
+    message: t => live() && onMessage(t),
+    state: (c, d) => live() && onLinkState(c, d),
+  };
+  link.recorder = S.recorder;
+  S.dev = S.saved = null;
+  S.lastSeq = null;
+  S.dropped = 0;
+  S.lastOk = S.lastBad = 0;
+  setConnState('connecting', 'Connecting…');
+  link.start();
+  updateControls();
+}
+
+async function stopLink() {
+  if (S.link) {
+    const link = S.link;
+    S.link = null;
+    link.recorder = null;
+    setConnState('off', 'Not connected');
+    log('Disconnected');
+    await link.close();
+  }
+  S.dev = null;
+  updateControls();
+}
+
+function onLinkState(connected, desc) {
+  log(desc);
+  if (connected) {
+    setConnState('on', desc);
+  } else {
+    if (!desc.startsWith('Disconnected') && !desc.startsWith('Replay finished')) {
+      S.pauseUntil = performance.now() + 5000;  // failed: don't hammer the port
+    }
+    S.link = null;
+    S.dev = null;
+    setConnState('off', desc);
+    refreshPorts();
+  }
+  updateControls();
+}
+
+function setConnState(state, text) {
+  const dot = $('connDot');
+  dot.style.color = { on: 'var(--ok)', connecting: 'var(--warn)', off: 'var(--off)' }[state];
+  dot.title = text;
+  status(text);
+}
+
+function updateControls() {
+  const link = S.link;
+  const connected = !!link;
+  const canCmd = connected && !(link instanceof ReplayLink);
+  const hasSettings = canCmd && !!S.dev;
+  $('connectBtn').textContent = connected ? 'Disconnect' : 'Connect';
+  $('connectBtn').disabled = !connected && !hasSerial;
+  $('portSelect').disabled = connected || !S.ports.length;
+  $('startBtn').disabled = !hasSettings;
+  $('startBtn').textContent = S.dev && S.dev.streaming ? '■  Stop' : '▶  Start';
+  for (const w of [...Object.values(widgets), $('saveBtn'), $('defaultsBtn'), $('regReadBtn'), $('regWriteBtn')]) w.disabled = !hasSettings;
+  if (!connected) $('rateLabel').textContent = '';
+}
+
+// =============================================================================
+// Device settings
+// =============================================================================
+let applyTimer = null;
+
+function onSettings(s) {
+  const first = S.dev === null;
+  S.dev = s;
+  if (first || S.saved === null) S.saved = { ...s };  // what the device booted with = what is stored
+  for (const name of APPLY_ORDER) {
+    if (name === 'blindzone') widgets.blindzone.max = s.num_samples - 1;
+    setWidgetValue(widgets[name], s[name]);
+  }
+  updateControls();
+  updateHints();
+}
+
+function onParamEdited() {
+  updateHints();
+  clearTimeout(applyTimer);
+  applyTimer = setTimeout(applyChanges, 300);  // auto-apply shortly after the last change
+}
+
+function applyChanges() {
+  if (!S.link || !S.dev) return;
+  for (const name of APPLY_ORDER) {
+    const v = widgetValue(widgets[name]);
+    if (v !== S.dev[name]) S.link.setParam(name, v);
+  }
+}
+
+function saveToDevice() {
+  if (!S.link) return;
+  clearTimeout(applyTimer);
+  applyChanges();
+  S.link.saveSettings();
+}
+
+function restoreDefaults() {
+  if (S.link && confirm("Load the firmware's default settings?\nThey are only stored permanently when you press 'Save to device'.")) {
+    S.link.loadDefaults();
+  }
+}
+
+function toggleStreaming() {
+  if (S.link && S.dev) S.link.setParam('streaming', S.dev.streaming ? 0 : 1);
+}
+
+function updateHints() {
+  const w = widgets, v = name => widgetValue(w[name]);
+  const n = v('num_samples');
+  w.blindzone.max = n - 1;
+  const t = samplePeriod(v('adc_prescaler'));
+  const mps = t * soundSpeed() / 2;
+  const pingMs = n * t * 1000;
+  const rate = 1000 / (pingMs + v('ping_interval') + 1);
+  const [unit, k] = units();
+  hints.Range.textContent =
+    `Range ${(n * mps * k).toFixed(1)} ${unit} · blind zone ${(v('blindzone') * mps * k).toFixed(2)} ${unit} · ` +
+    `resolution ${(mps * 100).toFixed(2)} cm · ≈${rate.toFixed(0)} pings/s`;
+
+  const fReq = v('drive_freq'), fAct = actualDriveFreq(fReq);
+  const burstUs = v('burst_pulses') / fAct * 1e6;
+  let tx = `Actual ${(fAct / 1000).toFixed(3)} kHz · burst ${burstUs.toFixed(0)} µs`;
+  if (fReq > ISR_BURST_MAX_FREQ) tx += ' · sampling pauses during the burst';
+  hints.Transmit.textContent = tx;
+
+  const bpf = BPF_FREQ[v('bpf_reg')];
+  hints.Receive.textContent = bpf && fAct <= 250000 && Math.abs(bpf - fAct) / fAct > 0.15
+    ? `⚠ Filter is set to ${bpf / 1000} kHz but the transducer runs at ${(fAct / 1000).toFixed(0)} kHz.` : '';
+
+  const mode = v('depth_mode');
+  rows.tuss_threshold.hidden = mode !== 0;
+  rows.sw_threshold.hidden = mode !== 2;
+  hints['Bottom detection'].textContent = [
+    'Uses the TUSS4470 comparator output (OUT4).',
+    'Picks the strongest echo after the blind zone.',
+    'Picks the first sample above the threshold after the blind zone.'][[0, 1, 2].includes(mode) ? mode : 0];
+
+  const dev = S.dev, saved = S.saved;
+  const unsaved = !!(dev && saved && APPLY_ORDER.some(k2 => dev[k2] !== saved[k2]));
+  $('saveBtn').textContent = unsaved ? 'Save to device  •' : 'Save to device';
+  const fw = S.firmware ? `Firmware: ${S.firmware}. ` : '';
+  $('deviceHint').textContent = fw + (unsaved ? 'Changes are active but not saved — they are lost on power-off.' : 'Changes apply immediately.');
+  $('nmeaHint').textContent = S.nmeaOut
+    ? 'Sending to the selected serial port.'
+    : "Pick a USB-serial or RS-422 adapter wired to the chart plotter's NMEA 0183 input. " +
+      '(Browsers cannot run the TCP server of the desktop app.)';
+}
+
+function onRegister(addr, value) {
+  log(`TUSS4470 reg ${hex2(addr)} = ${hex2(value)}`);
+  if (parseHex($('regAddr').value, 0, 0x3F) === addr) $('regVal').value = hex2(value);
+}
+
+function onMessage(text) {
+  log(text);
+  if (text.startsWith('Device: Open Echo firmware')) S.firmware = text.split('firmware')[1].trim();
+  else if (text.startsWith('Device: Settings saved')) S.saved = S.dev ? { ...S.dev } : null;
+  status(text.replace('Device: ', ''));
+  updateHints();
+}
+
+// =============================================================================
+// Data
+// =============================================================================
+function resetHistory() {
+  S.hist = null;
+  S.bin = null;
+  S.filled = 0;
+  S.head = 0;
+  S.dirty = true;
+}
+
+function geometryChanged() {
+  S.dirty = true;
+  updateHints();
+}
+
+function binColumn(col) {
+  if (!S.bin) return;
+  const n = S.n, h = S.binH, src = S.hist, dst = S.bin, bs = S.binStart;
+  const off = col * n, doff = col * h;
+  for (let y = 0; y < h; y++) {
+    let m = 0;
+    for (let i = off + bs[y], e = off + bs[y + 1]; i < e; i++) if (src[i] > m) m = src[i];
+    dst[doff + y] = m;
+  }
+}
+
+function onEcho(f) {
+  S.frames++;
+  if (S.lastSeq !== null) {
+    const gap = (f.seq - S.lastSeq) & 0xFFFF;
+    if (gap > 1 && gap < 1000) S.dropped += gap - 1;
+  }
+  S.lastSeq = f.seq;
+
+  const n = f.samples.length, cap = historyRows();
+  if (!S.hist || S.cap !== cap || S.n !== n) {
+    S.hist = new Uint8Array(cap * n);
+    S.cap = cap;
+    S.head = 0;
+    S.filled = 0;
+    S.bin = null;
+  }
+  S.n = n;
+  S.sampleTime = f.sampleTime;
+  S.hist.set(f.samples, S.head * n);
+  binColumn(S.head);
+  S.head = (S.head + 1) % S.cap;
+  S.filled = Math.min(S.filled + 1, S.cap);
+  S.latest = f;
+  S.dirty = true;
+
+  const mps = f.sampleTime * soundSpeed() / 2;
+  if (f.depthIndex !== null) {
+    S.depthWin.push(f.depthIndex * mps);
+    if (S.depthWin.length > smoothing()) S.depthWin.splice(0, S.depthWin.length - smoothing());
+    S.depthM = median(S.depthWin);
+  } else {
+    S.depthM = null;
+  }
+
+  if (S.nmeaOut && S.depthM !== null && performance.now() - S.lastNmea >= 1000) {
+    S.lastNmea = performance.now();
+    S.nmeaOut.sendDepth(S.depthM);
+  }
+}
+
+// =============================================================================
+// Drawing
+// =============================================================================
+const wf = $('wf'), ascan = $('ascan');
+const wfCtx = wf.getContext('2d'), ascanCtx = ascan.getContext('2d');
+const off = document.createElement('canvas');
+const offCtx = off.getContext('2d');
+let img = null, img32 = null;
+let dpr = 1;
+const AXIS_W = 48;     // css px for the depth axis
+const BG = '#000';
+
+function sizeCanvases() {
+  dpr = window.devicePixelRatio || 1;
+  for (const c of [wf, ascan]) {
+    const r = c.parentElement.getBoundingClientRect();
+    const w = Math.max(1, Math.round(r.width * dpr)), h = Math.max(1, Math.round(r.height * dpr));
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+  }
+}
+
+function niceStep(range, target) {
+  const raw = range / Math.max(1, target);
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const m = raw / p;
+  return (m < 1.5 ? 1 : m < 3 ? 2 : m < 7 ? 5 : 10) * p;
+}
+
+function depthTicks(maxDepth, heightPx) {
+  if (!(maxDepth > 0)) return { ticks: [], step: 1 };
+  const step = niceStep(maxDepth, Math.max(2, heightPx / (40 * dpr)));
+  const ticks = [];
+  for (let d = 0; d <= maxDepth + 1e-9; d += step) ticks.push(d);
+  return { ticks, step };
+}
+
+function drawWaterfall(maxDepth, k) {
+  const ctx = wfCtx, W = wf.width, H = wf.height;
+  const ax = Math.round(AXIS_W * dpr), pw = Math.max(1, W - ax), ph = H;
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+
+  if (S.filled) {
+    const hImg = Math.max(1, Math.min(S.n, ph));
+    if (!S.bin || S.binH !== hImg || S.bin.length !== S.cap * hImg) {
+      S.binH = hImg;
+      S.bin = new Uint8Array(S.cap * hImg);
+      S.binStart = new Int32Array(hImg + 1);
+      for (let y = 0; y <= hImg; y++) S.binStart[y] = Math.floor(y * S.n / hImg);
+      for (let i = 0; i < S.filled; i++) binColumn((S.head - 1 - i + S.cap) % S.cap);
+    }
+
+    // contrast
+    let lo = 0, hi = 255;
+    if ($('levels').value === '0') {
+      const colStep = S.filled > 40 ? 4 : 1;
+      let sum = 0, sum2 = 0, cnt = 0;
+      for (let i = 0; i < S.filled; i += colStep) {
+        const o = ((S.head - 1 - i + S.cap) % S.cap) * hImg;
+        for (let y = 0; y < hImg; y += 2) { const v = S.bin[o + y]; sum += v; sum2 += v * v; cnt++; }
+      }
+      const m = sum / cnt, sd = Math.sqrt(Math.max(0, sum2 / cnt - m * m));
+      lo = Math.max(0, m - 2 * sd);
+      hi = Math.min(255, m + 2 * sd);
+      if (hi - lo < 4) { lo = 0; hi = 255; }
+    }
+    const map = new Uint32Array(256);
+    for (let v = 0; v < 256; v++) map[v] = S.lut[clamp(Math.round((v - lo) * 255 / (hi - lo)), 0, 255)];
+
+    if (!img || img.width !== S.cap || img.height !== hImg) {
+      img = new ImageData(S.cap, hImg);
+      img32 = new Uint32Array(img.data.buffer);
+      off.width = S.cap;
+      off.height = hImg;
+    }
+    img32.fill(0xFF000000);
+    const cap = S.cap, bin = S.bin;
+    for (let i = 0; i < S.filled; i++) {
+      const x = cap - S.filled + i;                         // newest on the right
+      const o = ((S.head - S.filled + i + cap * 2) % cap) * hImg;
+      for (let y = 0, p = x; y < hImg; y++, p += cap) img32[p] = map[bin[o + y]];
+    }
+    offCtx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, ax, 0, pw, ph);
+  }
+
+  // depth axis and grid
+  ctx.fillStyle = '#16181b';
+  ctx.fillRect(0, 0, ax, H);
+  const [unit] = units();
+  if (maxDepth > 0) {
+    const { ticks, step } = depthTicks(maxDepth, H);
+    const dec = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
+    ctx.font = `${11 * dpr}px system-ui, sans-serif`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 1;
+    for (const d of ticks) {
+      const y = Math.round(d / maxDepth * ph) + 0.5;
+      ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+      ctx.beginPath(); ctx.moveTo(ax, y); ctx.lineTo(W, y); ctx.stroke();
+      ctx.fillStyle = '#b8b8b8';
+      ctx.fillText(d.toFixed(dec), ax - 5 * dpr, clamp(y, 7 * dpr, H - 7 * dpr));
+    }
+    ctx.save();
+    ctx.translate(11 * dpr, H / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#9a9a9a';
+    ctx.fillText(`Depth (${unit})`, 0, 0);
+    ctx.restore();
+  }
+
+  if (S.depthM !== null && maxDepth > 0) {
+    const y = S.depthM * k / maxDepth * ph;
+    ctx.strokeStyle = '#ff2a2a';
+    ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.moveTo(ax, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+}
+
+function drawAscan(maxDepth, k, step) {
+  const ctx = ascanCtx, W = ascan.width, H = ascan.height;
+  ctx.fillStyle = BG;
+  ctx.fillRect(0, 0, W, H);
+  const f = S.latest;
+  if (!f || !(maxDepth > 0)) return;
+  const xOf = v => (v + 5.1) / 265.2 * W;     // 0..255 with 2 % padding
+  const yOf = d => d / maxDepth * H;
+
+  const dev = S.dev;
+  if (dev) {
+    ctx.fillStyle = 'rgba(255,255,255,0.10)';
+    ctx.fillRect(0, 0, W, yOf(dev.blindzone * step));
+  }
+
+  const { ticks } = depthTicks(maxDepth, H);
+  ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 1;
+  for (const d of ticks) {
+    const y = Math.round(yOf(d)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  const s = f.samples, n = s.length;
+  ctx.strokeStyle = '#00ffff';
+  ctx.lineWidth = Math.max(1, dpr);
+  ctx.beginPath();
+  for (let i = 0; i < n; i++) {
+    const x = xOf(s[i]), y = i / n * H;
+    if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+  }
+  ctx.stroke();
+
+  if (dev && dev.depth_mode === 2) {
+    const x = Math.round(xOf(dev.sw_threshold)) + 0.5;
+    ctx.strokeStyle = '#ffff00';
+    ctx.setLineDash([6 * dpr, 4 * dpr]);
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  if (S.depthM !== null) {
+    const y = yOf(S.depthM * k);
+    ctx.strokeStyle = '#ff2a2a';
+    ctx.lineWidth = 2 * dpr;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+}
+
+function redraw() {
+  requestAnimationFrame(redraw);
+  if (!S.dirty) return;
+  S.dirty = false;
+  const [unit, k] = units();
+  const step = S.sampleTime * soundSpeed() / 2 * k;   // display units per sample
+  const maxDepth = S.n * step;
+  drawWaterfall(maxDepth, k);
+  if (!$('ascanWrap').hidden) drawAscan(maxDepth, k, step);
+
+  $('depthLabel').textContent = S.depthM !== null ? `${(S.depthM * k).toFixed(2)} ${unit}` : '---';
+  const f = S.latest, extra = [];
+  if (f && f.temperature !== null) extra.push(`${f.temperature.toFixed(1)} °C`);
+  if (f && f.driveVoltage !== null) extra.push(`VDRV ${f.driveVoltage.toFixed(1)} V`);
+  $('infoLabel').textContent = extra.join('\n');
+}
+
+function updateStats() {
+  if (S.recorder) {
+    const secs = Math.floor((Date.now() - S.recorder.started) / 1000);
+    const mb = (S.recorder.bytes / 1e6).toFixed(1);
+    $('recBtn').textContent = `■  Stop recording  ${String(secs / 60 | 0).padStart(2, '0')}:${String(secs % 60).padStart(2, '0')}  (${mb} MB)`;
+  }
+  if (!S.link) return;
+  const p = S.link.parser;
+  const ok = p.ok - S.lastOk, bad = p.bad - S.lastBad;
+  S.lastOk = p.ok;
+  S.lastBad = p.bad;
+  const quality = bad ? ` · ${(100 * ok / (ok + bad)).toFixed(0)}% ok` : '';
+  const drop = S.dropped ? ` · ${S.dropped} dropped` : '';
+  $('rateLabel').textContent = `${S.frames} pings/s${quality}${drop}`;
+  S.frames = 0;
+}
+
+// =============================================================================
+// NMEA / recording
+// =============================================================================
+async function toggleNmea() {
+  const box = $('nmeaCheck');
+  if (S.nmeaOut) { await S.nmeaOut.close(); S.nmeaOut = null; }
+  if (box.checked) {
+    let port;
+    try { port = await navigator.serial.requestPort(); }
+    catch (_) { box.checked = false; updateHints(); return; }
+    const out = new NmeaSerialOut();
+    try {
+      await out.open(port, Number($('nmeaBaud').value));
+      S.nmeaOut = out;
+      log(`NMEA output on ${portLabel(port)} @ ${$('nmeaBaud').value} baud`);
+    } catch (e) {
+      onMessage('NMEA output failed: ' + e.message);
+      box.checked = false;
+    }
+    refreshPorts();
+  }
+  $('nmeaBaud').disabled = !!S.nmeaOut;
+  updateHints();
+}
+
+function toggleRecording() {
+  const btn = $('recBtn');
+  if (!S.recorder) {
+    S.recorder = new Recorder();
+    if (S.link) S.link.recorder = S.recorder;
+    btn.classList.add('recording');
+    updateStats();
+    log('Recording (kept in memory, downloaded when you stop)');
+    status('Recording…');
+    return;
+  }
+  const rec = S.recorder;
+  S.recorder = null;
+  if (S.link) S.link.recorder = null;
+  btn.classList.remove('recording');
+  btn.textContent = '●  Record';
+  const d = new Date(rec.started), pad = v => String(v).padStart(2, '0');
+  const name = `openecho_${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_` +
+               `${pad(d.getHours())}-${pad(d.getMinutes())}-${pad(d.getSeconds())}.oerec`;
+  const url = URL.createObjectURL(rec.blob());
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+  log(`Saved ${rec.packets} packets to ${name}`);
+  status(`Recording saved (${rec.packets} packets)`);
+}
+
+// =============================================================================
+// Misc
+// =============================================================================
+function log(text) {
+  const el = $('log');
+  const t = new Date().toTimeString().slice(0, 8);
+  el.textContent += `${t}  ${text}\n`;
+  const lines = el.textContent.split('\n');
+  if (lines.length > 501) el.textContent = lines.slice(-501).join('\n');
+  el.scrollTop = el.scrollHeight;
+}
+
+let statusTimer = null;
+function status(text) {
+  const el = $('statusMsg');
+  el.textContent = text;
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { el.textContent = ''; }, 5000);
+}
+
+function toggleFullscreen() {
+  if (document.fullscreenElement) document.exitFullscreen();
+  else document.documentElement.requestFullscreen().catch(() => {});
+}
+
+function onKey(e) {
+  const tag = e.target.tagName;
+  if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(tag) || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'Space') { e.preventDefault(); toggleStreaming(); }
+  else if (e.key === 'r' || e.key === 'R') toggleRecording();
+  else if (e.key === 'f' || e.key === 'F' || e.key === 'F11') { e.preventDefault(); toggleFullscreen(); }
+}
+
+// =============================================================================
+// Start
+// =============================================================================
+buildSettings();
+loadUiSettings();
+wireUi();
+wireSplitter();
+updateControls();
+updateHints();
+sizeCanvases();
+S.dirty = true;
+requestAnimationFrame(redraw);
+setInterval(updateStats, 1000);
+
+if (hasSerial) {
+  navigator.serial.addEventListener('connect', () => { S.manualDisconnect = false; autoConnect(); });
+  navigator.serial.addEventListener('disconnect', () => refreshPorts());
+  refreshPorts().then(autoConnect);
+  setInterval(autoConnect, 3000);   // retries after a failed open
+} else {
+  $('noSerial').hidden = false;
+  $('portSelect').add(new Option('Web Serial not available'));
+  $('portSelect').disabled = true;
+}
+</script>
+</body>
+</html>
