@@ -57,13 +57,19 @@ struct __attribute__((packed)) Settings {
   uint8_t  vdrvReg;
   uint8_t  adcPrescaler;
   uint8_t  streaming;
+  // protocol v3
+  uint8_t  bpf2Reg;
+  uint8_t  logampReg;
+  uint8_t  devCtrl2;
+  uint8_t  vdrvWaitMs;
 };
 static_assert(sizeof(Settings) == SETTINGS_SIZE, "Settings layout changed - update protocol.h and Python");
 
 static const Settings DEFAULTS PROGMEM = {
   DEFAULT_NUM_SAMPLES, DEFAULT_BLINDZONE, DEFAULT_DRIVE_FREQ, DEFAULT_PING_INTERVAL_MS,
   DEFAULT_BURST_PULSES, DEFAULT_DEPTH_MODE, DEFAULT_SW_THRESHOLD, DEFAULT_TUSS_THRESHOLD,
-  DEFAULT_BPF_REG, DEFAULT_LNA_GAIN, DEFAULT_VDRV_REG, DEFAULT_ADC_PRESCALER, DEFAULT_STREAMING
+  DEFAULT_BPF_REG, DEFAULT_LNA_GAIN, DEFAULT_VDRV_REG, DEFAULT_ADC_PRESCALER, DEFAULT_STREAMING,
+  DEFAULT_BPF2_REG, DEFAULT_LOGAMP_REG, DEFAULT_DEV_CTRL2, DEFAULT_VDRV_WAIT_MS
 };
 
 static Settings S;            // active settings
@@ -141,6 +147,18 @@ static void sendTextP(PGM_P s) {
   txEnd();
 }
 
+// "<prefix>0xAB<suffix>" -- for messages that carry a register value
+static void sendTextHexP(PGM_P prefix, uint8_t v, PGM_P suffix) {
+  static const char hexd[] PROGMEM = "0123456789ABCDEF";
+  uint16_t n = strlen_P(prefix) + 4 + strlen_P(suffix);
+  txBegin(PKT_TEXT, n);
+  while (pgm_read_byte(prefix)) txByte(pgm_read_byte(prefix++));
+  txByte('0'); txByte('x');
+  txByte(pgm_read_byte(&hexd[v >> 4])); txByte(pgm_read_byte(&hexd[v & 15]));
+  while (pgm_read_byte(suffix)) txByte(pgm_read_byte(suffix++));
+  txEnd();
+}
+
 static void sendSettings() {
   txBegin(PKT_SETTINGS, 1 + sizeof(Settings));
   txByte(PROTO_VERSION);
@@ -192,8 +210,11 @@ static void sendReg(uint8_t addr) {
 
 static void applyTuss() {
   tussWrite(0x10, S.bpfReg);         // BPF_CONFIG_1: band-pass centre frequency
-  tussWrite(0x13, S.lnaGain & 0x03); // DEV_CTRL_2: LNA gain
+  tussWrite(0x11, S.bpf2Reg);        // BPF_CONFIG_2: filter Q, centre trim
+  tussWrite(0x12, S.logampReg);      // DEV_CTRL_1: log-amp slope / intercept
+  tussWrite(0x13, (S.devCtrl2 & 0xC4) | (S.lnaGain & 0x03)); // DEV_CTRL_2: VOUT scale, LNA gain
   tussWrite(0x16, S.vdrvReg);        // VDRV_CTRL
+  tussWrite(0x1B, 0x02);             // TOF_CONFIG: idle, VDRV_TRIGGER = charge (matters with "quiet listening")
   tussWrite(0x17, S.tussThreshold);  // ECHO_INT_CONFIG: threshold comparator on OUT_4
   tussWrite(0x1A, S.burstPulses);    // BURST_PULSE: pulses per burst
 }
@@ -206,8 +227,8 @@ static void applyDrive() {
   burstTop = period - 1;
 
   // Interrupts-off burst (burstSync): the timer is stopped 4*loops+1 cycles after
-  // it starts. Aim halfway between toggle 2N (last edge we want) and 2N+1.
-  uint32_t target = 2UL * S.burstPulses * period + period / 2;
+  // it starts. Aim halfway between toggle 2N+1 (last edge we want) and 2N+2.
+  uint32_t target = (2UL * S.burstPulses + 1) * period + period / 2;
   uint16_t loops = (uint16_t)((target + 1) / 4);
   if (!loops) loops = 1;
   burstLoops  = loops;
@@ -223,20 +244,29 @@ static inline void stopTransducer() {
   TIMSK1 = 0;
 }
 
-// Stop Timer1 and force the OC1A output latch low, so every burst starts
-// from the same level even if a previous one ended on an odd edge.
+// IO2 idles HIGH (datasheet 7.3.2: "IO2 is held high before burst enable to count the
+// number of pulses correctly"). The TUSS4470 starts the burst on the first falling edge
+// and counts falling-to-falling periods, so N pulses need N+1 falling edges = 2N+1
+// toggles from high. The burst then ends by itself after BURST_PULSE pulses; with fewer
+// edges it stays open, IO2 stops toggling and the chip reports DRV_PULSE_FLT (and
+// PULSE_NUM_FLT) after the deglitch time. When the timer lets go of the pin it returns
+// to PORTB = high; that rising edge comes after the end of the burst and is ignored.
+#define BURST_TOGGLES(n) (2u * (n) + 1u)
+
+// Stop Timer1 and force the OC1A output latch high, so the first toggle is the
+// falling edge that starts the burst.
 static void resetBurstOutput() {
   TCCR1B = 0;
   TIMSK1 = 0;
   TCNT1  = 0;
-  TCCR1A = _BV(COM1A1);              // normal mode, "clear OC1A on match"...
-  TCCR1C = _BV(FOC1A);               // ...forced now -> OC1A = 0
+  TCCR1A = _BV(COM1A1) | _BV(COM1A0); // normal mode, "set OC1A on match"...
+  TCCR1C = _BV(FOC1A);                // ...forced now -> OC1A = 1
 }
 
 // <= ISR_BURST_MAX_FREQ: count edges in an interrupt, sampling keeps running.
 static void startTransducerBurst() {
   resetBurstOutput();
-  togglesLeft = S.burstPulses * 2;
+  togglesLeft = BURST_TOGGLES(S.burstPulses);
   OCR1A  = burstTop;
   TCCR1A = _BV(COM1A0);              // toggle OC1A on compare match
   TIFR1  = _BV(OCF1A);
@@ -268,7 +298,7 @@ static void burstSync() {
     : [ctl] "n" (_SFR_MEM_ADDR(TCCR1B)), [start] "r" (start)
     : "memory");
   SREG = sreg;
-  TCCR1A = 0;                        // pin back to PORTB (low)
+  TCCR1A = 0;                        // pin back to PORTB (high)
 }
 
 // OUT_4 comparator, rising edge
@@ -297,6 +327,10 @@ static uint32_t getParam(const Settings &s, uint8_t id) {
     case P_PING_INTERVAL:  return s.pingIntervalMs;
     case P_STREAMING:      return s.streaming;
     case P_VDRV:           return s.vdrvReg;
+    case P_BPF2:           return s.bpf2Reg;
+    case P_LOGAMP:         return s.logampReg;
+    case P_DEV_CTRL2:      return s.devCtrl2;
+    case P_VDRV_WAIT:      return s.vdrvWaitMs;
   }
   return 0;
 }
@@ -356,8 +390,24 @@ static PGM_P setParam(uint8_t id, uint32_t v) {
       S.streaming = v;
       return nullptr;
     case P_VDRV:
-      if (v > 255) return PSTR("ERR vdrv must be 0-255");
+      if (v > 127) return PSTR("ERR vdrv must be 0-127 (bit 7 is reserved)");
       S.vdrvReg = v;
+      return nullptr;
+    case P_BPF2:
+      if (v > 0x3F) return PSTR("ERR bpf2 must be 0-0x3F");
+      S.bpf2Reg = v;
+      return nullptr;
+    case P_LOGAMP:
+      if (v > 255) return PSTR("ERR logamp must be 0-255");
+      S.logampReg = v;
+      return nullptr;
+    case P_DEV_CTRL2:
+      if (v & ~0xC4UL) return PSTR("ERR dev_ctrl2: only bits 7, 6 and 2 (LNA gain is separate)");
+      S.devCtrl2 = v;
+      return nullptr;
+    case P_VDRV_WAIT:
+      if (v > 200) return PSTR("ERR vdrv_wait must be 0-200 ms");
+      S.vdrvWaitMs = v;
       return nullptr;
   }
   return PSTR("ERR unknown parameter");
@@ -365,7 +415,7 @@ static PGM_P setParam(uint8_t id, uint32_t v) {
 
 static bool isTussParam(uint8_t id) {
   return id == P_TUSS_THRESHOLD || id == P_BPF || id == P_LNA_GAIN ||
-         id == P_VDRV || id == P_BURST_PULSES;
+         id == P_VDRV || id == P_BURST_PULSES || id == P_BPF2 || id == P_LOGAMP || id == P_DEV_CTRL2;
 }
 
 static uint8_t xorBytes(const uint8_t *p, uint8_t n) {
@@ -495,7 +545,46 @@ static uint8_t adcPrescalerBits(uint8_t div) {
   }
 }
 
+// TUSS4470 status before a burst: optionally waits for VDRV to be charged, and reports
+// changes as text messages (rate-limited, the echo trailer carries the status of every ping).
+static uint8_t checkStatus() {
+  static uint8_t lastFlt, vdrvLow, hold;
+  const bool regulated = !(S.vdrvReg & 0x20);       // VDRV_READY means nothing with an external supply
+  uint8_t st = tussRead(0x1C) & 0x0F;
+  uint8_t flags = ST_VALID;
+  if (regulated && S.vdrvWaitMs && !(st & 0x08)) {
+    // about 120 us per poll (100 us + SPI read)
+    for (uint16_t polls = S.vdrvWaitMs * 8; polls && !(st & 0x08); polls--) {
+      _delay_us(100);
+      st = tussRead(0x1C) & 0x0F;
+    }
+    if (!(st & 0x08)) flags |= ST_WAIT_TIMEOUT;
+  }
+  if (hold) hold--;
+  const uint8_t flt = st & 0x07;
+  if (flt != lastFlt && !hold) {
+    const uint8_t neu = flt & ~lastFlt;
+    if (neu & 0x04) sendTextP(PSTR("WARN TUSS4470: the burst had fewer pulses than set (PULSE_NUM_FLT)"));
+    if (neu & 0x02) sendTextP(PSTR("WARN TUSS4470: driver stuck during the burst (DRV_PULSE_FLT) - check IO2 and the drive frequency"));
+    if (neu & 0x01) sendTextP(PSTR("ERR TUSS4470: internal memory CRC error (EE_CRC_FLT)"));
+    if (!flt) sendTextP(PSTR("TUSS4470 faults cleared"));
+    lastFlt = flt;
+    hold = 100;
+  }
+  if (regulated && !(st & 0x08)) {
+    if (!vdrvLow && !hold) {
+      sendTextP(PSTR("WARN VDRV was not fully charged before the burst: transmit level varies. Longer pause, 20 mA charge current or 'wait for charge' help"));
+      hold = 100;
+    }
+    vdrvLow = 200;                                  // stays "low" until 200 pings in a row were charged
+  } else if (vdrvLow) {
+    vdrvLow--;
+  }
+  return flags | st;
+}
+
 static void ping() {
+  const uint8_t status = checkStatus();
   const uint16_t n  = S.numSamples;
   const uint16_t bz = S.blindzone;
   const uint8_t  thr = S.swThreshold;
@@ -513,7 +602,7 @@ static void ping() {
   depthDetectSample = DEPTH_NONE;
 
   uint16_t i = 0;
-  tussWrite(0x1B, 0x01);               // start time-of-flight
+  tussWrite(0x1B, 0x01);               // start time-of-flight (also clears VDRV_TRIGGER, see datasheet 7.3.1)
   if (S.driveFreq > ISR_BURST_MAX_FREQ) {
     // Sampling pauses during the interrupts-off burst. Send a placeholder (0xFF,
     // "transmitting") for every sample period it took, so all later samples keep
@@ -543,7 +632,7 @@ static void ping() {
     }
   }
 
-  tussWrite(0x1B, 0x00);               // stop time-of-flight
+  tussWrite(0x1B, 0x02);               // stop time-of-flight, VDRV_TRIGGER: recharge during the pause
   stopTransducer();                    // safety, normally already stopped
 
   uint16_t depth;
@@ -560,7 +649,16 @@ static void ping() {
   tx16(VDRV_NONE);                     // no VDRV measurement on this board yet
   tx16(pingSeq++);
   txByte(S.adcPrescaler);
+  txByte(status);
   txEnd();
+}
+
+// DEVICE_ID must read 0xB9: tells a missing or unpowered chip / broken SPI apart from a quiet transducer
+static void checkChip() {
+  const uint8_t id = tussRead(0x1D), rev = tussRead(0x1E);
+  if (id == 0xB9) sendTextHexP(PSTR("TUSS4470 found, revision "), rev, PSTR(""));
+  else sendTextHexP(PSTR("ERR TUSS4470 not found: DEVICE_ID reads "), id,
+                    PSTR(" instead of 0xB9. Check the shield's power (VPWR, VDD) and the SPI wiring."));
 }
 
 // =====================================================================
@@ -574,7 +672,7 @@ void setup() {
 
   DDRB  |= _BV(PB0) | _BV(PB1);        // IO1, IO2 outputs
   PORTB |= _BV(PB0);                   // IO1 high
-  PORTB &= ~_BV(PB1);                  // IO2 idle low
+  PORTB |= _BV(PB1);                   // IO2 idle high (see resetBurstOutput)
 
   DDRD  &= ~_BV(PD2);                  // OUT_4 input with pull-up
   PORTD |= _BV(PD2);
@@ -592,22 +690,29 @@ void setup() {
 
   sei();
   sendTextP(PSTR("Open Echo firmware " FW_VERSION));
-  if (!fromEeprom) sendTextP(PSTR("Using default settings (nothing saved in EEPROM)"));
+  if (!fromEeprom) sendTextP(PSTR("Using default settings (nothing saved in EEPROM for this firmware version)"));
+  checkChip();
   sendSettings();
 }
 
 void loop() {
   processCommands();
 
+  bool pinged = false;
   if (S.streaming || singleShot) {
     singleShot = 0;
     ping();
+    pinged = true;
   }
 
-  // pause between pings, still answering commands
+  // Pause between pings, still answering commands. After a ping the full pause
+  // is always kept, also when the next CMD_PING_ONCE is already waiting: the
+  // VDRV capacitor then gets the same recharge time before every burst, so
+  // host-timed pings (dual frequency) have a constant transmit level. Only an
+  // idle sonar reacts to CMD_PING_ONCE straight away.
   for (uint16_t ms = S.pingIntervalMs; ms; ms--) {
     _delay_ms(1);
     processCommands();
-    if (singleShot) break;
+    if (singleShot && !pinged) break;
   }
 }

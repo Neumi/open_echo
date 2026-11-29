@@ -1,6 +1,6 @@
 #pragma once
 // =====================================================================
-// Open Echo serial protocol, version 2
+// Open Echo serial protocol, version 3
 // Mirrored in echo_interface.py -- keep both in sync.
 // =====================================================================
 //
@@ -20,9 +20,14 @@
 //                   vdrv_x100   u16   (VDRV_NONE  = not measured)
 //                   sequence    u16   (increments every ping, for drop detection)
 //                   adc_prescaler u8  (sample period = 13 * prescaler / 16 MHz)
-//                 N = length - 9
-//   PKT_SETTINGS  proto_version u8 + Settings struct (see .ino, 19 bytes)
-//   PKT_TEXT      ASCII message (boot banner, errors, confirmations)
+//                   status u8         (v3: ST_VALID | ST_WAIT_TIMEOUT | DEV_STAT bits 3:0,
+//                                      read just before this ping's burst)
+//                 N = length - 10   (v2 had no status byte: N = length - 9. The status byte
+//                                    always has bits 6 and 5 set, the v2 prescaler byte never
+//                                    has both, so a reader can tell the two apart.)
+//   PKT_SETTINGS  proto_version u8 + Settings struct (see .ino, 23 bytes)
+//   PKT_TEXT      ASCII message (boot banner, chip check, errors, "WARN ..." on TUSS4470
+//                 faults and uncharged VDRV, confirmations)
 //   PKT_REG       addr u8, value u8 (TUSS4470 register read-back)
 //
 // ---------------------------------------------------------------------
@@ -38,7 +43,7 @@
 //
 // Commands are only executed between pings, never during sampling.
 
-#define PROTO_VERSION 2
+#define PROTO_VERSION 3
 
 #define SYNC1 0xAA
 #define SYNC2 0x55
@@ -72,14 +77,24 @@
 #define P_PING_INTERVAL  10  // ms between pings, 0 .. MAX_PING_INTERVAL_MS
 #define P_STREAMING      11  // 0 = stopped, 1 = continuous pings
 #define P_VDRV           12  // raw VDRV_CTRL (0x16)
-#define P_COUNT          13
+#define P_BPF2           13  // raw BPF_CONFIG_2 (0x11): bits 5:4 filter Q, bits 3:0 centre trim (0 .. 0x3F)
+#define P_LOGAMP         14  // raw DEV_CTRL_1 (0x12): bit 7 override, 6:4 slope, 3:0 intercept
+#define P_DEV_CTRL2      15  // DEV_CTRL_2 (0x13) bits 7, 6, 2 (log-amp stage disable, VOUT 5 V scale);
+                             // bits 1:0 always come from P_LNA_GAIN
+#define P_VDRV_WAIT      16  // max ms to wait for VDRV_READY before a burst, 0 = don't wait (0 .. 200)
+#define P_COUNT          17
 
 #define DEPTH_MODE_TUSS   0  // first OUT_4 comparator edge after the blind zone
 #define DEPTH_MODE_MAX    1  // strongest sample after the blind zone
 #define DEPTH_MODE_SW     2  // first sample >= sw_threshold after the blind zone
 
-#define ECHO_TRAILER_SIZE 9
-#define SETTINGS_SIZE     19
+// echo trailer status byte
+#define ST_VALID          0x60   // always set (tells v3 apart from v2, see above)
+#define ST_WAIT_TIMEOUT   0x80   // VDRV was still not charged when the wait ran out
+// bits 3:0 = DEV_STAT (0x1C): 3 VDRV_READY, 2 PULSE_NUM_FLT, 1 DRV_PULSE_FLT, 0 EE_CRC_FLT
+
+#define ECHO_TRAILER_SIZE 10
+#define SETTINGS_SIZE     23
 #define MAX_CMD_PAYLOAD   8
 
 #define DEPTH_NONE 0xFFFF
