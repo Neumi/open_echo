@@ -14,6 +14,8 @@
 //              D8  = PB0 = IO1         D9  = PB1 = IO2 (Timer1 OC1A burst output)
 //              D2  = PD2 = OUT_4 threshold comparator (INT0)
 //              A0  = ADC0 echo envelope
+//              A1  = VDRV monitor (divider, see settings.h)   A2 = NTC temperature
+//              D7  = PD7 = boost converter enable (shield v3.2)
 
 #include "settings.h"
 #include "protocol.h"
@@ -23,6 +25,7 @@
 #include <avr/pgmspace.h>
 #include <util/delay.h>
 #include <string.h>
+#include <math.h>
 
 #ifndef FW_VERSION
 #error "sonar_settings.h not found or incomplete - add it as a tab in this sketch"
@@ -583,8 +586,57 @@ static uint8_t checkStatus() {
   return flags | st;
 }
 
+// =====================================================================
+// Slow analog inputs (between pings): VDRV on A1, NTC on A2
+// =====================================================================
+// One 10-bit conversion, AVcc reference, 125 kHz ADC clock (~104 us). The first
+// conversion after a channel change is thrown away so the sample-and-hold settles.
+static uint16_t adcRead10(uint8_t ch) {
+  ADMUX  = _BV(REFS0) | (ch & 0x07);                   // right-adjusted
+  ADCSRA = _BV(ADEN) | _BV(ADIF) | _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+  uint16_t v = 0;
+  for (uint8_t k = 0; k < 2; k++) {
+    ADCSRA |= _BV(ADSC);
+    while (ADCSRA & _BV(ADSC));
+    v = ADC;
+  }
+  return v;
+}
+
+static uint16_t readVdrvX100() {
+#if VDRV_SENSE
+  const uint32_t a = adcRead10(1);
+  return (uint16_t)((a * ADC_VREF_X100 * (VDRV_DIV_TOP_K + VDRV_DIV_BOTTOM_K) + 511UL * VDRV_DIV_BOTTOM_K)
+                    / (1023UL * VDRV_DIV_BOTTOM_K));
+#else
+  return VDRV_NONE;
+#endif
+}
+
+static int16_t readTempX100() {
+#if NTC_SENSE
+  const uint16_t a = adcRead10(2);
+  if (a < 10 || a > 1013) return TEMP_NONE;           // open (no NTC) or shorted
+  const float r = NTC_PULLUP_OHM * a / (1023.0f - a);
+  const float t = 1.0f / (1.0f / 298.15f + logf(r / NTC_R25_OHM) / NTC_BETA) - 273.15f;
+  if (t < -55.0f || t > 150.0f) return TEMP_NONE;
+  return (int16_t)lroundf(t * 100.0f);
+#else
+  return TEMP_NONE;
+#endif
+}
+
 static void ping() {
   const uint8_t status = checkStatus();
+
+  // VDRV just before the burst (the charged level), temperature every few pings
+  static int16_t  tempX100 = TEMP_NONE;
+  static uint8_t  tempCountdown;
+  const uint16_t vdrvX100 = readVdrvX100();
+  if (!tempCountdown) { tempX100 = readTempX100(); tempCountdown = NTC_EVERY_PINGS; }
+  tempCountdown--;
+  ADMUX = _BV(REFS0) | _BV(ADLAR);     // back to ADC0, 8-bit (left-adjusted) for the echo
+
   const uint16_t n  = S.numSamples;
   const uint16_t bz = S.blindzone;
   const uint8_t  thr = S.swThreshold;
@@ -645,8 +697,8 @@ static void ping() {
 
   txChk = cs;
   tx16(depth);
-  tx16((uint16_t)TEMP_NONE);           // no temperature sensor on this board yet
-  tx16(VDRV_NONE);                     // no VDRV measurement on this board yet
+  tx16((uint16_t)tempX100);
+  tx16(vdrvX100);
   tx16(pingSeq++);
   txByte(S.adcPrescaler);
   txByte(status);
@@ -670,6 +722,16 @@ void setup() {
   uartInit();
   spiInit();
 
+  // Boost converter enable (D7). Started first so VPWR has settled before the chip
+  // check and the first burst (the LM2733 has no soft-start: ~2 ms inrush).
+  DDRD |= _BV(PD7);
+#if BOOST_ENABLE
+  PORTD |= _BV(PD7);
+  _delay_ms(20);
+#else
+  PORTD &= ~_BV(PD7);
+#endif
+
   DDRB  |= _BV(PB0) | _BV(PB1);        // IO1, IO2 outputs
   PORTB |= _BV(PB0);                   // IO1 high
   PORTB |= _BV(PB1);                   // IO2 idle high (see resetBurstOutput)
@@ -683,7 +745,7 @@ void setup() {
   // ADC0, AVcc reference, left-adjusted (8-bit result in ADCH)
   ADMUX  = _BV(REFS0) | _BV(ADLAR);
   ADCSRB = 0;
-  DIDR0  = _BV(ADC0D);
+  DIDR0  = _BV(ADC0D) | _BV(ADC1D) | _BV(ADC2D);
 
   bool fromEeprom = loadSettings();
   applyTuss();

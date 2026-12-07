@@ -7,7 +7,34 @@
 // win over these defaults; "Factory defaults" in the interface restores them.
 // =====================================================================
 
-#define FW_VERSION "3.0"
+#define FW_VERSION "3.2"
+
+// ---------------------- HARDWARE (compile-time only) ----------------------
+// Shield v3.2: D7 drives the LM2733 boost converter's SHDN pin (100k pull-down on the
+// board, so the boost is off until the firmware turns it on). 1 = boost on at power-up,
+// 0 = keep it off (e.g. when VPWR comes from an external supply via J8 pin 1).
+// Harmless on older shields, where D7 is not connected.
+#define BOOST_ENABLE         1
+
+// VDRV monitor on A1: divider VDRV -> R8 (top) -> A1 -> R9 (bottom) -> GND, in kOhm.
+// Shield v3.2: 750k / 62k (measures VDRV). Shield v3: 75k / 10k (measures vINN after D5).
+// Set VDRV_SENSE to 0 to send "not measured" instead.
+#define VDRV_SENSE           1
+#define VDRV_DIV_TOP_K       750UL
+#define VDRV_DIV_BOTTOM_K    62UL
+// ADC reference = AVcc. Measure the Arduino's 5 V pin and put the value here (in 10 mV)
+// for an exact reading: 500 = 5.00 V.
+#define ADC_VREF_X100        500UL
+
+// NTC on A2 (shield v3.2 connector J4): 10k pull-up to VDD, NTC to GND. Ratiometric,
+// valid as long as the shield's VDD (IOREF) equals the ADC reference (Uno: both 5 V).
+// Set NTC_SENSE to 0 to send "not measured" instead. Without an NTC the reading is
+// reported as "not measured" automatically.
+#define NTC_SENSE            1
+#define NTC_PULLUP_OHM       10000.0f
+#define NTC_R25_OHM          10000.0f   // NTC resistance at 25 °C
+#define NTC_BETA             3950.0f    // NTC beta value (B25/85), see its datasheet
+#define NTC_EVERY_PINGS      16         // temperature changes slowly: measure every N pings
 
 // ---------------------- SERIAL (compile-time only) ----------------------
 // Must be exact at 16 MHz and fast enough to stream one byte per 13 us:
