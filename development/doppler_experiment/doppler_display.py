@@ -47,7 +47,7 @@ except ImportError:
 # =============================================================================
 F_CPU = 16_000_000
 SYNC = b"\xaa\x55"
-PROTO_DOPPLER = 0xD1
+PROTO_DOPPLER = 0xD2
 PKT_SETTINGS, PKT_TEXT, PKT_REG, PKT_DOPPLER = 0x02, 0x03, 0x04, 0x05
 CMD_GET_SETTINGS, CMD_SET_PARAM, CMD_SAVE, CMD_DEFAULTS = 0x10, 0x11, 0x12, 0x13
 CMD_PING_ONCE, CMD_TUSS_WRITE, CMD_TUSS_READ = 0x14, 0x15, 0x16
@@ -60,10 +60,11 @@ SETTINGS_STRUCT = struct.Struct("<BIHHHBBBBBBB")
 SETTINGS_FIELDS = ("proto", "drive_freq", "listen_us", "capture_us", "interval_ms", "burst_cycles",
                    "echo_threshold", "zc_config", "bpf_reg", "lna_gain", "vdrv_reg", "streaming")
 PING_HEADER = struct.Struct("<HIHBBH")       # seq, t_start, half_period, burst_cycles, flags, n_edges
-EDGE_DTYPE = np.dtype([("lo", "<u2"), ("aux", "u1")])
+EPOCH_MARKS = struct.Struct("<15H")   # first edge index of each later Timer1 epoch
+EDGE_DTYPE = np.dtype([("lo", "<u2"), ("env", "u1")])
 FLAG_FULL, FLAG_RESYNC = 0x01, 0x02
 MAX_EDGES = 450
-MAX_PAYLOAD = PING_HEADER.size + 3 * MAX_EDGES
+MAX_PAYLOAD = PING_HEADER.size + EPOCH_MARKS.size + 3 * MAX_EDGES
 
 
 def xor8(data: bytes) -> int:
@@ -134,7 +135,7 @@ class Ping:
     cycles: int
     flags: int
     t: np.ndarray         # edge times, ticks after t_start (float)
-    amp: np.ndarray       # envelope at each edge, 0..15
+    amp: np.ndarray       # envelope (A0, ADC counts 0..255) at each edge
 
     @property
     def f_tx(self) -> float:
@@ -146,23 +147,26 @@ class Ping:
 
 
 def decode_ping(payload: bytes) -> Optional[Ping]:
-    if len(payload) < PING_HEADER.size:
+    if len(payload) < PING_HEADER.size + EPOCH_MARKS.size:
         return None
     seq, t_start, half, cycles, flags, n = PING_HEADER.unpack_from(payload)
-    if len(payload) != PING_HEADER.size + 3 * n or half == 0:
+    if len(payload) != PING_HEADER.size + EPOCH_MARKS.size + 3 * n or half == 0:
         return None
-    rec = np.frombuffer(payload, dtype=EDGE_DTYPE, count=n, offset=PING_HEADER.size)
-    epoch = t_start >> 16
-    hi = epoch + (rec["aux"] >> 4).astype(np.int64)
+    marks = np.array(EPOCH_MARKS.unpack_from(payload, PING_HEADER.size))
+    rec = np.frombuffer(payload, dtype=EDGE_DTYPE, count=n, offset=PING_HEADER.size + EPOCH_MARKS.size)
+    epoch_rel = np.searchsorted(marks, np.arange(n), side="right")   # overflows since t_start's epoch
+    hi = (t_start >> 16) + epoch_rel.astype(np.int64)
     t_abs = (hi << 16) + rec["lo"].astype(np.int64)
     return Ping(seq, t_start, half, cycles, flags, (t_abs - t_start).astype(np.float64),
-                (rec["aux"] & 0x0F).astype(np.float64))
+                rec["env"].astype(np.float64))
 
 
 # =============================================================================
 # Analysis (pure numpy, no Qt)
 # =============================================================================
 MIN_FIT_EDGES = 6
+NOISE_RMS_TICKS = 16      # > 1 us timing scatter: not a clean carrier, i.e. noise
+ENV_VOLTS = 5.0 / 256     # ADC counts -> volts (AVcc reference)
 
 
 @dataclass
@@ -209,8 +213,10 @@ class Echo:
     t0: float             # first edge (ticks after t_start)
     t1: float             # last edge
     edges: np.ndarray     # indices into the ping's edge arrays
-    amp: float            # mean envelope 0..15
+    amp: float            # mean envelope, ADC counts 0..255
     ringdown: bool
+    peak: float = 0.0     # highest envelope value (log-amp, so this is the echo level)
+    noise: bool = False   # edges don't form a clean carrier
     fit: Optional[Fit] = None
     f_rx: Optional[float] = None
     v: Optional[float] = None       # m/s, + = approaching
@@ -220,7 +226,9 @@ class Echo:
 
     @property
     def strength(self) -> float:
-        return len(self.edges) * (1.0 + self.amp)
+        # VOUT is logarithmic: the peak is the echo level (about 0.6 dB per count in
+        # practice); length only breaks ties
+        return self.peak + 0.1 * len(self.edges)
 
 
 @dataclass
@@ -230,10 +238,24 @@ class Analysis:
     target: Optional[Echo] = None
     ringdown: Optional[Echo] = None
 
+    @property
+    def noisy(self) -> bool:
+        return any(e.noise for e in self.echoes) or bool(self.ping.flags & FLAG_FULL)
+
 
 def analyze(ping: Ping, c: float, blind_m: float = 0.0, gate=None, min_cycles: int = 10,
-            trim: int = 3, max_gap: float = 3.5) -> Analysis:
-    """Split the edges into echoes, fit each echo's carrier and pick the target."""
+            trim: int = 1, max_gap: float = 3.5, prefer_r: Optional[float] = None,
+            plateau_v: float = 0.08) -> Analysis:
+    """Split the edges into echoes, fit each echo's carrier and pick the target.
+
+    The carrier is fitted only on the echo's plateau (envelope within plateau_v of
+    its peak): in the weak rising and decaying parts the comparator fires later
+    because of its hysteresis, which would bend the fit and fake a Doppler shift.
+
+    prefer_r: range of the echo tracked so far. It stays the target unless another
+    echo is clearly (about 6 dB) stronger, so the target doesn't hop between two
+    similar echoes."""
+    window = plateau_v / ENV_VOLTS
     res = Analysis(ping)
     t = ping.t
     if len(t) == 0:
@@ -252,26 +274,45 @@ def analyze(ping: Ping, c: float, blind_m: float = 0.0, gate=None, min_cycles: i
     breaks = np.nonzero(np.diff(t[idx]) > max_gap * T)[0] + 1
     burst_end = 2 * ping.half * (ping.cycles + 1)
     to_m = c / (2.0 * F_CPU)
+    max_len = 3 * ping.cycles + 40          # an echo can't be much longer than the burst + ringing
     for seg in np.split(idx, breaks):
         ts = t[seg]
-        e = Echo(float(ts[0]), float(ts[-1]), seg, float(ping.amp[seg].mean()),
-                 ringdown=ts[0] < burst_end + 3 * T)
+        env = ping.amp[seg]
+        e = Echo(float(ts[0]), float(ts[-1]), seg, float(env.mean()),
+                 ringdown=ts[0] < burst_end + 3 * T, peak=float(env.max()))
         e.r0, e.r1 = e.t0 * to_m, e.t1 * to_m
-        inner = ts if e.ringdown else (ts[trim:len(ts) - trim] if len(ts) > 2 * trim + MIN_FIT_EDGES else ts)
+        if e.ringdown:
+            inner = ts
+        else:
+            top = np.nonzero(env >= e.peak - window)[0]          # plateau: first..last strong edge
+            inner = ts[top[0]:top[-1] + 1] if len(top) else ts
+            if len(inner) < 2 * MIN_FIT_EDGES:
+                inner = ts
+            if len(inner) > 2 * trim + MIN_FIT_EDGES:
+                inner = inner[trim:len(inner) - trim]
         e.fit = fit_carrier(inner, T)
         if e.fit is not None:
             e.f_rx = F_CPU / e.fit.period
             f_tx = ping.f_tx
             e.v = c * (e.f_rx - f_tx) / (e.f_rx + f_tx)
             e.v_sigma = c / (2 * f_tx) * (F_CPU * e.fit.sigma / e.fit.period ** 2)
+        if not e.ringdown and len(ts) >= MIN_FIT_EDGES:
+            e.noise = e.fit is None or e.fit.rms > NOISE_RMS_TICKS or len(ts) > max_len
         res.echoes.append(e)
         if e.ringdown and res.ringdown is None:
             res.ringdown = e
     cands = [e for e in res.echoes
-             if not e.ringdown and e.fit is not None and len(e.edges) >= min_cycles and e.r0 >= blind_m
-             and (gate is None or gate[0] <= e.r0 <= gate[1])]
+             if not e.ringdown and not e.noise and e.fit is not None and len(e.edges) >= min_cycles
+             and e.r0 >= blind_m and (gate is None or gate[0] <= e.r0 <= gate[1])]
     if cands:
-        res.target = max(cands, key=lambda e: e.strength)
+        best = max(cands, key=lambda e: e.strength)
+        if prefer_r is not None:
+            near = [e for e in cands if abs(e.r0 - prefer_r) < max(0.03, 6 * c / ping.f_tx)]
+            if near:
+                sticky = max(near, key=lambda e: e.strength)
+                if sticky.strength >= best.strength - 10:
+                    best = sticky
+        res.target = best
     return res
 
 
@@ -279,41 +320,164 @@ def wrap(x: float, period: float) -> float:
     return (x + period / 2) % period - period / 2
 
 
-class PhaseTracker:
-    """Pulse-pair Doppler: follows the carrier phase of the target from ping to ping."""
+def envelope_trace(ping: Ping, echo: Echo):
+    """Echo envelope resampled to one value per carrier cycle on the ping's own grid.
 
-    def __init__(self):
+    Returns (k0, trace): trace[i] is the envelope (ADC counts) at time (k0 + i) * T
+    after t_start."""
+    T = ping.T_tx
+    t = ping.t[echo.edges]
+    e = ping.amp[echo.edges]
+    k0 = int(np.floor(t[0] / T))
+    k1 = int(np.ceil(t[-1] / T))
+    return k0, np.interp(np.arange(k0, k1 + 1) * T, t, e)
+
+
+def _below_peak(x: np.ndarray, depth: float) -> np.ndarray:
+    """Envelope relative to its own peak, clipped `depth` counts below it.
+
+    VOUT is logarithmic, so fading shifts the whole trace up or down, and the echo
+    threshold then cuts it at a different place. Measured from the peak and cut at
+    a fixed depth, the shape no longer depends on the echo strength."""
+    peak = float(np.median(np.sort(x)[-5:]))           # robust against one noisy sample
+    return np.clip(x - peak + depth, 0.0, None)
+
+
+def envelope_shift(prev, cur, max_lag: int):
+    """Cross-correlate two envelope traces. Returns (delay change in cycles, match 0..1).
+
+    A positive shift means the echo arrived later than in the previous ping."""
+    (ka, a), (kb, b) = prev, cur
+    if len(a) < 3 or len(b) < 3:
+        return None, 0.0
+    depth = 0.9 * min(np.ptp(a), np.ptp(b))
+    if depth <= 2:
+        return None, 0.0
+    a, b = _below_peak(a, depth), _below_peak(b, depth)
+    xc = np.correlate(b, a, mode="full")                  # xc[i]: b[n + lag] * a[n], lag = i - (len(a) - 1)
+    lags = np.arange(-(len(a) - 1), len(b)) + (kb - ka)   # lag in absolute cycles
+    ok = np.abs(lags) <= max_lag
+    if not ok.any():
+        return None, 0.0
+    xc = np.where(ok, xc, -np.inf)
+    i = int(np.argmax(xc))
+    frac = 0.0
+    if 0 < i < len(xc) - 1 and np.isfinite(xc[i - 1]) and np.isfinite(xc[i + 1]):
+        y0, y1, y2 = xc[i - 1], xc[i], xc[i + 1]
+        den = y0 - 2 * y1 + y2
+        if den < 0:
+            frac = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5))   # parabolic peak
+    match = float(xc[i] / np.sqrt(np.dot(a, a) * np.dot(b, b)))
+    return float(lags[i] + frac), match
+
+
+class EchoTracker:
+    """Follows the target from ping to ping and measures how far it moved.
+
+    Per ping pair:
+      1. the carrier phase gives the delay change to a few nanoseconds, but only
+         modulo one carrier period;
+      2. the change predicted from the previous velocity (very accurate while
+         the motion is smooth) and the envelope cross-correlation (unambiguous,
+         but only good to ~0.1-0.3 cycle depending on echo strength) are
+         combined, weighted by how well each has matched recently;
+      3. if they disagree by more than 1.5 cycles (and 5 sigma) and the envelope
+         match is clean, the motion changed suddenly and the envelope wins;
+      4. the phase is unwrapped around that reference.
+    The accumulated delay gives a range that is as steady as the phase; it is
+    pulled slowly towards the coarse envelope-centre range so it can't drift.
+    """
+
+    MIN_MATCH = 0.8       # envelope correlation needed to trust it for unwrapping
+    ANCHOR = 0.005        # pull towards the coarse range per ping (~10 s at 20 pings/s)
+    OVERRIDE_MIN = 1.5    # cycles: envelope overrides the prediction beyond this ...
+    OVERRIDE_SIGMA = 5.0  # ... and beyond this many combined sigmas
+    OVERRIDE_MATCH = 0.95 # ... but only with a clean envelope match (a fade can clip the echo's front)
+
+    def __init__(self, use_envelope: bool = True):
+        self.use_envelope = use_envelope
         self.reset()
 
     def reset(self):
         self.prev = None
-        self.v = None          # last phase velocity (m/s, + = approaching)
+        self.v = None          # last velocity (m/s, + = approaching)
         self.sigma = None      # its uncertainty (m/s)
         self.disp = 0.0        # m, + = moved closer since reset
+        self.tau = None        # tracked echo delay, ticks
+        self.match = None      # last envelope match 0..1
+        self.locked_by = None  # what the phase was unwrapped with
+        self.last_r0 = None
+        self.var_p = 0.3 ** 2  # recent squared error of the velocity prediction, cycles^2
+        self.var_e = 0.3 ** 2  # recent squared error of the envelope estimate, cycles^2
+
+    def range_m(self, c: float) -> Optional[float]:
+        return None if self.tau is None else c * self.tau / (2.0 * F_CPU)
 
     def update(self, ping: Ping, target: Optional[Echo], c: float) -> Optional[float]:
         if target is None or target.fit is None:
             self.prev = None
             self.v = None
+            self.tau = None
+            self.last_r0 = None
             return None
-        sig_tau = max(target.fit.rms, 0.5) / np.sqrt(target.fit.used)      # ticks
-        cur = (ping.t_start, target.fit.tau, target.r0, ping.half, sig_tau)
+        T = ping.T_tx
+        trace = envelope_trace(ping, target)
+        w = _below_peak(trace[1], 0.7 * np.ptp(trace[1]))
+        centre = (trace[0] + float(np.dot(np.arange(len(w)), w) / w.sum())) * T if w.sum() > 0 else target.t0
+        tau_abs = centre - ping.cycles * T / 2          # ≈ start of the echo, from its centre
+        sig_tau = max(target.fit.rms, 0.5) / np.sqrt(target.fit.used)
+        cur = dict(t_start=ping.t_start, tau_fit=target.fit.tau, trace=trace, sig=sig_tau,
+                   half=ping.half, tau_abs=tau_abs)
         prev, self.prev = self.prev, cur
-        if prev is None or prev[3] != ping.half:
+        self.last_r0 = target.r0
+        if prev is None or prev["half"] != ping.half:
+            self.tau, self.v = tau_abs, None
             return None
-        dt = ((ping.t_start - prev[0]) % (1 << 32)) / F_CPU
-        lam = c / ping.f_tx
-        if not 0 < dt < 2.0 or abs(target.r0 - prev[2]) > max(0.03, 3 * lam):
-            self.v = None              # different echo or a long gap: start over
+        dt = ((ping.t_start - prev["t_start"]) % (1 << 32)) / F_CPU
+        if not 0 < dt < 2.0:
+            self.tau, self.v = tau_abs, None
             return None
-        v_pred = self.v if self.v is not None else (target.v or 0.0)
-        pred = -2.0 * v_pred * dt / c * F_CPU                  # expected delay change, ticks
-        dtau = pred + wrap((target.fit.tau - prev[1]) - pred, ping.T_tx)
+
+        ref = None
+        self.match = None
+        env_ref = None
+        if self.use_envelope:
+            shift, self.match = envelope_shift(prev["trace"], trace, max_lag=max(6, len(trace) // 2))
+            if shift is not None and self.match >= self.MIN_MATCH:
+                env_ref = shift * T
+        pred_ref = -2.0 * self.v * dt / c * F_CPU if self.v is not None else None
+        if pred_ref is not None and env_ref is not None:
+            d = (env_ref - pred_ref) / T
+            if (abs(d) > max(self.OVERRIDE_MIN, self.OVERRIDE_SIGMA * np.sqrt(self.var_p + self.var_e))
+                    and self.match >= self.OVERRIDE_MATCH):
+                ref, self.locked_by = env_ref, "envelope"            # sudden change of motion
+            else:
+                wgt = self.var_p / (self.var_p + self.var_e)
+                ref, self.locked_by = pred_ref + wgt * d * T, "velocity + envelope"
+        elif pred_ref is not None:
+            ref, self.locked_by = pred_ref, "velocity"
+        elif env_ref is not None:
+            ref, self.locked_by = env_ref, "envelope"
+        if ref is None:
+            if abs(tau_abs - prev["tau_abs"]) > 6 * T:
+                self.tau, self.v = tau_abs, None             # jumped to another echo
+                return None
+            ref, self.locked_by = -2.0 * (target.v or 0.0) * dt / c * F_CPU, "frequency"
+        dtau = ref + wrap((target.fit.tau - prev["tau_fit"]) - ref, T)
+        if pred_ref is not None:
+            self.var_p = float(np.clip(0.9 * self.var_p + 0.1 * ((dtau - pred_ref) / T) ** 2, 0.02 ** 2, 1.0))
+        if env_ref is not None:
+            self.var_e = float(np.clip(0.9 * self.var_e + 0.1 * ((dtau - env_ref) / T) ** 2, 0.05 ** 2, 1.0))
         v = -c * dtau / (2.0 * dt * F_CPU)
         self.v = v
-        self.sigma = c * np.hypot(sig_tau, prev[4]) / (2.0 * dt * F_CPU)
+        self.sigma = c * np.hypot(sig_tau, prev["sig"]) / (2.0 * dt * F_CPU)
         self.disp += v * dt
+        self.tau = (self.tau if self.tau is not None else prev["tau_abs"]) + dtau
+        self.tau += self.ANCHOR * (tau_abs - self.tau)
         return v
+
+
+PhaseTracker = EchoTracker   # old name
 
 
 # =============================================================================
@@ -532,7 +696,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.device: Optional[dict] = None
         self.manual_disconnect = False
         self.retry_after = 0.0
-        self.tracker = PhaseTracker()
+        self.tracker = EchoTracker()
         self.last: Optional[Analysis] = None
         self.dev_time = 0.0
         self.prev_t_start = None
@@ -646,11 +810,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.wf_plot.setTitle("Echoes: red = coming closer, blue = moving away, grey = still / ring-down",
                               size="9pt")
         self.prof_plot = self.glw2.addPlot(row=0, col=1)
-        self.prof_plot.setLabel("bottom", "Envelope")
+        self.prof_plot.setLabel("bottom", "Envelope", units="V")
         self.prof_plot.setYLink(self.wf_plot)
         self.prof_plot.invertY(True)
         self.prof_plot.hideAxis("left")
-        self.prof_plot.setXRange(0, 16)
+        self.prof_plot.setXRange(0, 3)
+        self.thr_line = pg.InfiniteLine(angle=90, pen=pg.mkPen((230, 160, 40), width=1, style=Qt.DashLine),
+                                        label="threshold", labelOpts={"position": 0.95, "color": (230, 160, 40)})
+        self.prof_plot.addItem(self.thr_line)
         self.prof_plot.setMouseEnabled(x=False)
         self.prof_scatter = pg.ScatterPlotItem(size=4, pen=None)
         self.prof_plot.addItem(self.prof_scatter)
@@ -669,6 +836,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.status = QtWidgets.QLabel("")
         self.statusBar().addWidget(self.status, 1)
+        self.warn_label = QtWidgets.QLabel("")
+        self.warn_label.setStyleSheet("color: #ff9050;")
+        self.statusBar().addPermanentWidget(self.warn_label)
         self.rate_label = QtWidgets.QLabel("")
         self.statusBar().addPermanentWidget(self.rate_label)
 
@@ -764,9 +934,12 @@ class MainWindow(QtWidgets.QMainWindow):
         gl.addWidget(QtWidgets.QLabel("and"))
         gl.addWidget(self.gate_max)
         self.min_cycles = spin(6, 63, 10)
-        self.trim = spin(0, 10, 3)
-        self.trim.setToolTip("Leave out the first and last cycles of each echo, where the amplitude "
-                             "is changing and the comparator timing is less accurate.")
+        self.plateau = dspin(0.02, 2.0, 0.08, 0.01, 2, " V")
+        self.plateau.setToolTip("Fit the carrier only where the envelope is within this much of its peak. "
+                                "In the weaker parts the comparator fires later (hysteresis), which fakes "
+                                "a Doppler shift.")
+        self.trim = spin(0, 10, 1)
+        self.trim.setToolTip("Additionally leave out this many cycles at both ends of the plateau.")
         self.smooth = combo([(1, "Off"), (3, "3 pings"), (5, "5 pings"), (10, "10 pings"), (25, "25 pings")], 5)
         self.vscale = combo([(0.02, "± 2 cm/s"), (0.1, "± 10 cm/s"), (0.5, "± 0.5 m/s"), (2.0, "± 2 m/s")], 0.1)
         self.window_s = combo([(10, "10 s"), (30, "30 s"), (120, "2 min")], 30)
@@ -774,6 +947,7 @@ class MainWindow(QtWidgets.QMainWindow):
         f.addRow(self.gate_on)
         f.addRow(gl)
         f.addRow("Min. cycles", self.min_cycles)
+        f.addRow("Fit plateau within", self.plateau)
         f.addRow("Skip edge cycles", self.trim)
         f.addRow("Smoothing", self.smooth)
         f.addRow("Echo colors", self.vscale)
@@ -808,7 +982,7 @@ class MainWindow(QtWidgets.QMainWindow):
             sig = w.valueChanged if isinstance(w, QtWidgets.QSpinBox) else w.currentIndexChanged
             sig.connect(self._on_edit)
         self.zc_gate.toggled.connect(self._on_edit)
-        for w in (self.blind, self.gate_min, self.gate_max):
+        for w in (self.blind, self.gate_min, self.gate_max, self.plateau):
             w.valueChanged.connect(self._update_hints)
         for w in (self.min_cycles, self.trim):
             w.valueChanged.connect(self._update_hints)
@@ -824,7 +998,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.gate_min.setValue(float(qs.value("gate_min", 0.5)))
         self.gate_max.setValue(float(qs.value("gate_max", 5.0)))
         self.min_cycles.setValue(int(qs.value("min_cycles", 10)))
-        self.trim.setValue(int(qs.value("trim", 3)))
+        self.trim.setValue(int(qs.value("trim", 1)))
+        self.plateau.setValue(float(qs.value("plateau", 0.08)))
         for w, key in ((self.smooth, "smooth"), (self.vscale, "vscale"), (self.window_s, "window")):
             v = qs.value(key)
             if v is not None:
@@ -840,7 +1015,7 @@ class MainWindow(QtWidgets.QMainWindow):
         for key, val in (("sound", self.sound.value()), ("blind", self.blind.value()),
                          ("gate_on", "true" if self.gate_on.isChecked() else "false"),
                          ("gate_min", self.gate_min.value()), ("gate_max", self.gate_max.value()),
-                         ("min_cycles", self.min_cycles.value()), ("trim", self.trim.value()),
+                         ("min_cycles", self.min_cycles.value()), ("trim", self.trim.value()), ("plateau", self.plateau.value()),
                          ("smooth", self.smooth.currentData()), ("vscale", self.vscale.currentData()),
                          ("window", self.window_s.currentData()),
                          ("auto_connect", "true" if self.auto_connect.isChecked() else "false"),
@@ -1057,6 +1232,12 @@ class MainWindow(QtWidgets.QMainWindow):
             "The strongest echo beyond the blind zone (and inside the range limits, if set) is the target.")
         self.hints["Device"].setText("" if self.device else "Not connected.")
         self.blind_line.setValue(self.blind.value())
+        thr = v["echo_threshold"]
+        if thr & 0x10:
+            self.thr_line.setValue(0.4 + 0.04 * (thr & 0x0F))
+            self.thr_line.show()
+        else:
+            self.thr_line.hide()
 
     # ------------------------------------------------------------------ data
     def tare(self):
@@ -1071,7 +1252,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_ping(self, ping: Ping):
         c = self.sound.value()
         gate = (self.gate_min.value(), self.gate_max.value()) if self.gate_on.isChecked() else None
-        a = analyze(ping, c, self.blind.value(), gate, self.min_cycles.value(), self.trim.value())
+        a = analyze(ping, c, self.blind.value(), gate, self.min_cycles.value(), self.trim.value(),
+                    prefer_r=self.tracker.last_r0, plateau_v=self.plateau.value())
         if self.prev_t_start is not None:
             self.dev_time += ((ping.t_start - self.prev_t_start) % (1 << 32)) / F_CPU
         self.prev_t_start = ping.t_start
@@ -1086,9 +1268,11 @@ class MainWindow(QtWidgets.QMainWindow):
         tg = a.target
         v_freq = None if tg is None or tg.v is None else tg.v - self.v_offset
         disp = self.tracker.disp if v_phase is not None else None
-        self.series.append((self.dev_time, v_freq, v_phase, disp, tg.r0 if tg else None))
+        r_track = self.tracker.range_m(c)
+        self.series.append((self.dev_time, v_freq, v_phase, disp, r_track))
         if tg is not None and tg.f_rx is not None:
-            self.log_rows.append((round(self.dev_time, 6), ping.seq, round(tg.r0, 4), round(tg.f_rx, 3),
+            self.log_rows.append((round(self.dev_time, 6), ping.seq, round(tg.r0, 4),
+                                  "" if r_track is None else round(r_track, 5), round(tg.f_rx, 3),
                                   round(ping.f_tx, 3), round(v_freq, 5),
                                   "" if v_phase is None else round(v_phase, 6),
                                   "" if disp is None else round(disp, 6), len(tg.edges)))
@@ -1100,6 +1284,8 @@ class MainWindow(QtWidgets.QMainWindow):
             k = 2.0 / (n + 1)
             self.v_smooth = best if self.v_smooth is None or n == 1 else self.v_smooth + k * (best - self.v_smooth)
         self.last = a
+        self.warn_label.setText("⚠ Noise passes the echo threshold: raise it or lower the LNA gain"
+                                if a.noisy else "")
         self._paint_waterfall(a, c)
         self._update_readouts(a, v_freq, v_phase)
 
@@ -1133,9 +1319,14 @@ class MainWindow(QtWidgets.QMainWindow):
         shift = tg.f_rx - ping.f_tx
         self.ro["shift"].setText(f"{shift:+.1f} Hz")
         self.ro["rx"].setText(f"{tg.f_rx:,.2f} Hz")
-        self.ro["range"].setText(f"{tg.r0:.3f} m")
+        r_track = self.tracker.range_m(self.sound.value())
+        self.ro["range"].setText(f"{r_track:.4f} m" if r_track is not None and v_phase is not None
+                                 else f"{tg.r0:.3f} m")
         self.ro["vf"].setText(f"{fmt_v(v_freq)}  (±{fmt_v(tg.v_sigma)[1:]})")
-        self.ro["echo"].setText(f"{len(tg.edges)} cycles, jitter {tg.fit.rms / 16 * 1000:.0f} ns")
+        lock = ""
+        if v_phase is not None and self.tracker.match is not None:
+            lock = f", envelope match {self.tracker.match:.2f}"
+        self.ro["echo"].setText(f"{len(tg.edges)} cycles, jitter {tg.fit.rms / 16 * 1000:.0f} ns{lock}")
         self.ro["disp"].setText(f"{self.tracker.disp * 1000:+.2f} mm" if v_phase is not None else "—")
 
     def _reset_waterfall(self):
@@ -1157,7 +1348,9 @@ class MainWindow(QtWidgets.QMainWindow):
         for e in a.echoes:
             b0 = int(np.clip(e.r0 * scale, 0, self.RANGE_BINS - 1))
             b1 = int(np.clip(e.r1 * scale, b0, self.RANGE_BINS - 1)) + 1
-            if e.ringdown or e.v is None:
+            if e.noise:
+                rgb = np.array([90.0, 70.0, 70.0])
+            elif e.ringdown or e.v is None:
                 rgb = NEUTRAL * 0.55
             else:
                 v = e.v - self.v_offset
@@ -1165,7 +1358,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     v = self.tracker.v
                 x = float(np.clip(v / vmax, -1, 1))
                 rgb = NEUTRAL + abs(x) * ((APPROACH if x > 0 else RECEDE) - NEUTRAL)
-            rgb = rgb * (0.35 + 0.65 * e.amp / 15)
+            rgb = rgb * (0.35 + 0.65 * min(1.0, e.amp / 160))
             col[b0:b1, :3] = rgb.astype(np.uint8)
 
     def _update_plots(self):
@@ -1198,13 +1391,16 @@ class MainWindow(QtWidgets.QMainWindow):
             c = self.sound.value()
             r = a.ping.t * c / (2 * F_CPU)
             brushes = np.full(len(r), pg.mkBrush(150, 150, 150, 160))
+            for e in a.echoes:
+                if e.noise:
+                    brushes[e.edges] = pg.mkBrush(200, 90, 70, 140)
             if a.target is not None:
                 brushes[a.target.edges] = pg.mkBrush(0, 200, 160, 220)
                 self.target_line.setValue(a.target.r0)
                 self.target_line.show()
             else:
                 self.target_line.hide()
-            self.prof_scatter.setData(a.ping.amp + np.random.uniform(-0.3, 0.3, len(r)), r, brush=list(brushes))
+            self.prof_scatter.setData(a.ping.amp * ENV_VOLTS, r, brush=list(brushes))
 
     def save_csv(self):
         if not self.log_rows:
@@ -1218,7 +1414,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def write_csv(self, path):
         with open(path, "w", newline="") as fh:
             w = csv.writer(fh)
-            w.writerow(["time_s", "seq", "range_m", "f_rx_hz", "f_tx_hz", "v_freq_mps", "v_phase_mps",
+            w.writerow(["time_s", "seq", "range_m", "range_tracked_m", "f_rx_hz", "f_tx_hz", "v_freq_mps", "v_phase_mps",
                         "displacement_m", "cycles"])
             w.writerows(self.log_rows)
         self.status.setText(f"Saved {len(self.log_rows)} rows to {os.path.basename(path)}")

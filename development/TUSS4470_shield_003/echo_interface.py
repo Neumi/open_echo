@@ -84,7 +84,7 @@ ECHO_TRAILER = struct.Struct("<HhHHB")
 DEPTH_NONE, TEMP_NONE, VDRV_NONE = 0xFFFF, -32768, 0xFFFF
 
 MAX_SAMPLES = 20000
-MAX_PAYLOAD = MAX_SAMPLES + ECHO_TRAILER.size
+MAX_PAYLOAD = MAX_SAMPLES + ECHO_TRAILER.size + 1  # + v3 status byte
 
 F_CPU = 16_000_000
 DEPTH_MODES = [(0, "TUSS threshold (OUT4)"), (1, "Strongest echo"), (2, "Software threshold")]
@@ -175,7 +175,10 @@ class EchoFrame:
 
 
 def decode_echo(payload: bytes) -> Optional[EchoFrame]:
-    n = len(payload) - ECHO_TRAILER.size
+    # firmware 3.0 (protocol v3) appends a status byte with bits 6 and 5 always set;
+    # the v2 trailer ends with the ADC prescaler (16/32/64/128), which never has both
+    status = len(payload) and (payload[-1] & 0x60) == 0x60
+    n = len(payload) - ECHO_TRAILER.size - (1 if status else 0)
     if n <= 0:
         return None
     depth, temp, vdrv, seq, presc = ECHO_TRAILER.unpack_from(payload, n)
@@ -190,9 +193,10 @@ def decode_echo(payload: bytes) -> Optional[EchoFrame]:
 
 
 def decode_settings(payload: bytes) -> Optional[dict]:
-    if len(payload) != SETTINGS_STRUCT.size:
+    # protocol v3 (firmware 3.0) appends 4 TUSS4470 settings this app does not show; they are ignored
+    if len(payload) not in (SETTINGS_STRUCT.size, SETTINGS_STRUCT.size + 4):
         return None
-    return dict(zip(SETTINGS_FIELDS, SETTINGS_STRUCT.unpack(payload)))
+    return dict(zip(SETTINGS_FIELDS, SETTINGS_STRUCT.unpack_from(payload)))
 
 
 # =============================================================================
@@ -323,7 +327,7 @@ class DeviceLink(QThread):
                 s = decode_settings(payload)
                 if s is None:
                     self.message.emit("Unexpected settings packet size -- firmware/interface mismatch?")
-                elif s["proto"] != PROTO_VERSION:
+                elif s["proto"] not in (PROTO_VERSION, 3):
                     self.message.emit(f"Firmware speaks protocol v{s['proto']}, interface expects v{PROTO_VERSION}")
                 else:
                     self.got_settings = True

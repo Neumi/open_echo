@@ -955,7 +955,7 @@
         "uuid": "f4ed7d3d-80e5-40d5-acb7-90e55ed91287"
       }
     ],
-    "used_designators": "",
+    "used_designators": "C10,C15,C24,JP1,JP10,H1-4,#PWR37,#PWR50,J1-2,J4,J8,J10",
     "variants": []
   },
   "sheets": [

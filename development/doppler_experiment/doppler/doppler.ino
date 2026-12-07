@@ -19,7 +19,8 @@
 //   threshold (ZC_EN_ECHO_INT), so every echo becomes a burst of edges.
 //   A tight loop polls the INT1 flag and timestamps every rising edge
 //   (latency jitter ~0.4 us p-p, averaged out by the fit on the PC).
-//   With each edge the current log-amp envelope (A0, top 4 bits) is stored.
+//   With each edge the current log-amp envelope (A0, 8 bits) is stored, so
+//   the PC also gets the echo's envelope shape (used for cross-correlation).
 // * After the listen window the edge list is sent to the PC, which fits the
 //   carrier period of each echo (frequency Doppler) and tracks the carrier
 //   phase between pings (fine velocity / displacement).
@@ -40,9 +41,9 @@
 #include <util/delay.h>
 #include <string.h>
 
-#define FW_VERSION       "Doppler 1.0"
+#define FW_VERSION       "Doppler 1.1"
 #define UART_BAUD        1000000UL
-#define PROTO_DOPPLER    0xD1          // first byte of PKT_SETTINGS
+#define PROTO_DOPPLER    0xD2          // first byte of PKT_SETTINGS (0xD2: 8-bit envelope per edge)
 
 // ---------------------- limits ----------------------
 #define MAX_EDGES        450           // 3 bytes RAM each; 450 = 11 ms of 40 kHz echo
@@ -55,7 +56,7 @@
 #define MAX_INTERVAL_MS  5000
 
 // ---------------------- defaults ----------------------
-#define DEFAULT_DRIVE_FREQ     41000UL
+#define DEFAULT_DRIVE_FREQ     40000UL
 #define DEFAULT_BURST_CYCLES   32      // long burst = narrow spectrum = better Doppler
 #define DEFAULT_LISTEN_US      20000   // 3.4 m in air, 14.8 m in water
 #define DEFAULT_CAPTURE_US     0       // 0 = also capture the ring-down (resonance)
@@ -86,10 +87,13 @@
 
 // PKT_DOPPLER payload:
 //   seq u16, t_start u32 (Timer1 ticks of the first IO2 edge), half_period u16 (ticks),
-//   burst_cycles u8, flags u8, n_edges u16, then n_edges x { t_lo u16, aux u8 }
-//   aux = (overflows since t_start's epoch) << 4 | (envelope >> 4)
-//   edge time = ((t_start >> 16) + (aux >> 4)) << 16 | t_lo
-#define DOPPLER_HEADER   12
+//   burst_cycles u8, flags u8, n_edges u16, epoch_start u16[15],
+//   then n_edges x { t_lo u16, envelope u8 }
+//   epoch_start[k] = index of the first edge at least k+1 Timer1 overflows after
+//   t_start's epoch (n_edges if none). An edge's epoch = number of entries <= its index.
+//   edge time = ((t_start >> 16) + epoch) << 16 | t_lo
+#define N_EPOCH_MARKS    15
+#define DOPPLER_HEADER   (12 + 2 * N_EPOCH_MARKS)
 #define FLAG_FULL        0x01          // edge buffer filled up before the listen window ended
 #define FLAG_RESYNC      0x02          // ping schedule restarted (interval too short, or a slow command)
 
@@ -144,7 +148,8 @@ static Stored EEMEM eeStored;
 // ---------------------- state ----------------------
 static volatile uint16_t tHi;         // Timer1 overflow count = upper 16 bits of the clock
 static uint16_t edgeLo[MAX_EDGES];
-static uint8_t  edgeAux[MAX_EDGES];
+static uint8_t  edgeEnv[MAX_EDGES];
+static uint16_t epochMark[N_EPOCH_MARKS];
 static uint16_t pingSeq;
 static uint8_t  singleShot;
 static uint8_t  scheduled;
@@ -517,6 +522,7 @@ static bool ping(uint32_t start) {
   const uint16_t endHi = (uint16_t)(end >> 16);
   const uint8_t  eLo = (uint8_t)epoch;
   uint16_t n = 0;
+  uint8_t curRel = 0;                          // epoch of the last stored edge
 
   // Overflows and the end of the window are handled by interrupts during the
   // capture (once per 4 ms), so the wait loop below only has to watch one flag.
@@ -542,7 +548,6 @@ static bool ping(uint32_t start) {
       :: [eifr] "I" (_SFR_IO_ADDR(EIFR)), [intf] "I" (INTF1), [gp] "I" (_SFR_IO_ADDR(GPIOR0)));
     uint16_t t = TCNT1;                        // timestamp first, everything else after
     if (!(EIFR & _BV(INTF1))) break;           // woke up by the end of the window
-    EIFR = _BV(INTF1);
 
     // upper clock bits for t (the overflow ISR may run around the TCNT1 read)
     cli();
@@ -555,11 +560,16 @@ static bool ping(uint32_t start) {
 
     uint8_t rel = (uint8_t)h - eLo;
     if (rel > sRel || (rel == sRel && t >= sLo)) {
+      while (curRel < rel && curRel < N_EPOCH_MARKS) epochMark[curRel++] = n;   // rare
       edgeLo[n]  = t;
-      edgeAux[n] = (uint8_t)(rel << 4) | (ADCH >> 4);
+      edgeEnv[n] = ADCH;
       if (++n >= MAX_EDGES) { flags |= FLAG_FULL; break; }
     }
+    // Clear the flag only now: an edge that arrived while this handler ran would
+    // get a late timestamp, so it is skipped (the PC's fit allows missing edges).
+    EIFR = _BV(INTF1);
   }
+  while (curRel < N_EPOCH_MARKS) epochMark[curRel++] = n;
 
   TIMSK1 = _BV(TOIE1);
   GPIOR0 = 0;
@@ -573,9 +583,10 @@ static bool ping(uint32_t start) {
   txByte(S.burstCycles);
   txByte(flags);
   tx16(n);
+  for (uint8_t k = 0; k < N_EPOCH_MARKS; k++) tx16(epochMark[k]);
   for (uint16_t i = 0; i < n; i++) {
     tx16(edgeLo[i]);
-    txByte(edgeAux[i]);
+    txByte(edgeEnv[i]);
   }
   txEnd();
   resyncFlag = 0;
