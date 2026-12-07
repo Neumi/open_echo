@@ -1,5 +1,5 @@
 // =====================================================================
-// Open Echo firmware v2 -- Arduino Uno R3 (ATmega328P) + TUSS4470
+// Open Echo firmware v3.2 -- Arduino Uno R3 (ATmega328P) + TUSS4470
 // =====================================================================
 //
 // - Samples are streamed over the UART while they are converted: no sample
@@ -28,7 +28,7 @@
 #include <math.h>
 
 #ifndef FW_VERSION
-#error "sonar_settings.h not found or incomplete - add it as a tab in this sketch"
+#error "settings.h not found or incomplete - add it as a tab in this sketch"
 #endif
 
 // ---------------------- compile-time checks ----------------------
