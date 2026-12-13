@@ -2,9 +2,10 @@ name: Publish Docs to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [main, refactor-python-code]
     paths:
       - 'documentation/**'
+      - 'app/**'
       - '_config.yml'
       - 'Gemfile'
       - 'README.md'

@@ -53,6 +53,8 @@ just_the_docs:
   heading_anchors: true
 
 aux_links:
+  Open Echo App:
+    - https://neumi.github.io/open_echo/app/
   GitHub:
     - https://github.com/Neumi/open_echo
 
