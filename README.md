@@ -78,6 +78,10 @@ UNO R4 WiFi with a Raymarine CPT-S transducer:
 
 The interface runs in the browser and talks to the Arduino over Web Serial (USB), or over the network to the UNO R4 WiFi or the optional [Python bridge](web_interface/README.md). It shows a live echogram with the detected depth, water temperature and drive voltage, lets you change all sonar settings at runtime, and can record, replay, map depths with a GPS and send NMEA depth to a chart plotter. More in the [web interface README](web_interface/README.md).
 
+The current interface with a dual-frequency Raymarine CPT-S transducer, switching between 80 kHz and 200 kHz (UNO R4 WiFi over WiFi, 4× speed):
+
+<img alt="Open Echo interface with a Raymarine CPT-S at 80 kHz and 200 kHz" src="documentation/images/open_echo_CPTS_80_200kHz.gif" width="960">
+
 Live echogram in water (6x speed, recorded with the previous Python interface):  
 <img alt="Software running with live echo data" src="documentation/images/echogram_fast.gif" width="600">
 
