@@ -1,9 +1,15 @@
 ---
 layout: default
-title: Desktop Interface
+title: Desktop Interface (v2)
 parent: Getting Started
-nav_order: 3
+nav_order: 13
 ---
+
+> [!WARNING]
+> **This page is about the previous Python software for the v2 shield (deprecated).** The current
+> interface is the [Browser App](browser_app.md); for the v3.2 shield, see the
+> [getting started guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md).
+
 
 # Getting Started Open Echo Interface Software
 

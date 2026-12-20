@@ -1,10 +1,3 @@
----
-layout: home
-title: Open Echo
-nav_exclude: true
----
-
-
 <div align="center">
   <img align="right" style="width:300px" alt="Open Echo Cover" src="documentation/images/open_echo_logo.svg">
 </div>
@@ -13,7 +6,7 @@ nav_exclude: true
 
 An ongoing open-source hardware and software project for building sonar systems for testing, boating, bathymetry, and research.
 
-[Discord](https://discord.com/invite/rerCyqAcrw) | [Getting Started Guide](documentation/getting_started/index.md) | [Hardware Files](https://github.com/neumi/open_echo/tree/main/TUSS4470_shield_002/TUSS4470_shield_hardware/TUSS4470_shield)
+[Getting Started Guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md) | [Browser App](https://neumi.github.io/open_echo/app/) | [Web Interface](https://github.com/Neumi/open_echo/tree/main/web_interface/) | [Firmware](https://github.com/Neumi/open_echo/tree/main/firmware/TUSS4470_arduino/) | [Hardware Files](https://github.com/Neumi/open_echo/tree/main/hardware/) | [Changelog](https://github.com/Neumi/open_echo/blob/main/CHANGELOG.md) | [Discord](https://discord.com/invite/rerCyqAcrw)
 
 ## Overview
 
@@ -21,43 +14,75 @@ Open Echo makes SONAR technology accessible for developers, researchers, and hob
 
 Use cases range from reverse-engineering car parking sensors and reading depth data on a yacht, to operating a Lowrance Tripleshot side-scan transducer or streaming data to a Pixhawk on a custom boat.
 
+<img alt="Open Echo shield v3.2 on an Arduino" src="documentation/images/TUSS4470_shield003.jpg" width="700">
+
 ### Key Features
 
-* **Universal Transducer Support:** Works with commercial and DIY transducers in water and air.
-* **Flexible Firmware:** Run the [RAW Data Firmware](documentation/getting_started/TUSS4470_firmware.md) to process echoes yourself, or the [NMEA Output Firmware](https://github.com/neumi/open_echo/tree/main/TUSS4470_shield_002/arduino/NMEA_DBT_OUT/NMEA_DBT_OUT.ino) for NMEA0183 DBT compatibility (sends depth data directly to PCs, Pixhawk, or marine controllers).
-* **Python Interface:** The [desktop software](documentation/getting_started/desktop_interface.md) provides live raw data visualization and TCP data streaming.
-* **Tested Range:** Confirmed depth tracking of >50 m in water.
-* **Network Ready:** Includes a PicoW implementation (software only, the shield itself is Arduino UNO R3 compatible) that transfers RAW data over UDP directly to the Python interface.
+* **Universal Transducer Support:** commercial and DIY transducers from 40 to 1000 kHz, in water and air.
+* **Up to ≈ 34 V Drive Voltage:** an on-board boost converter makes the transmit voltage from the Arduino's 5 V. No extra power supply needed.
+* **Uno R3 and UNO R4 WiFi:** one firmware for both. The UNO R4 WiFi opens its own WiFi network, so a laptop or tablet can show the sonar without a cable.
+* **Browser Interface:** a single HTML file, nothing to install. Live echogram, depth, water temperature and drive voltage, all sonar settings, recording and replay.
+* **Depth Mapping and Chart Plotters:** survey with a GPS and export depth maps (GeoTIFF, KML, GeoJSON, …), or send the depth as NMEA 0183 to a chart plotter or Pixhawk.
+* **Tested Range:** confirmed depth tracking of more than 50 m in water.
 
-## Hardware & Getting Started
+## The v3.2 Shield
 
-The primary development platform is the [TUSS4470 Arduino Shield](documentation/getting_started/TUSS4470_hardware.md). It stacks directly on top of an Arduino Uno to drive the TUSS4470 ultrasonic driver.
+The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R3, UNO R4 WiFi or UNO R4 Minima and drives the transducer with the TI TUSS4470 ultrasonic driver.
 
-**Upcoming Board:** A new development version is in the works and will hopefully be released in the coming weeks. It features an on-board boost converter and slightly improved signal routing.
+<img alt="Shield v3.2: jumpers, connectors and solder bridges" src="documentation/images/TUSS4470_shield003_overview.png">
 
-* **Powering (Current Board):** Provide driver voltage via Arduino VIN or the external XT30 connector. You can also currently use an MT3608 boost converter to step up USB power to your required drive voltage (requires manual soldering until the new board is released).
-* **Capabilities:** Drives transducers from 40–1000 kHz, filters signals, and sends raw echo data to the backend. It captures 1800 samples at 13.2 µs/sample (roughly an 18m range in water at 8-bit resolution). You can manually add delays in the code to extend the detection range for further distances.
+| | |
+|---|---|
+| **Drive voltage** | Boost converter, ≈ 34 V with jumper J2 (5–20 V from the TUSS4470's regulator without it), or an external supply up to 40 V on J1 |
+| **Frequency** | 40–1000 kHz; filter capacitors selected with solder bridges (40 / 200 / 600 / 1000 kHz) |
+| **Range** | up to 20000 samples per ping on the Uno R3 (≈ 190 m), 12000 on the UNO R4 (≈ 115 m); 13 µs per sample at the finest setting |
+| **Measurements** | echo on A0, drive voltage (VDRV) on A1, water temperature (NTC) on A2, the Arduino's own 5 V |
+| **Connection** | USB (all boards); WiFi access point on the UNO R4 WiFi |
+
+What changed from the previous v2 board, and how to set the jumpers, is explained in the [getting started guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md#2-whats-new-in-the-v32-hardware). The full list of changes is in the [changelog](https://github.com/Neumi/open_echo/blob/main/CHANGELOG.md).
+
+## Getting Started
+
+1. **Set the jumpers:** J8 on "boost", J2 fitted for maximum range, and close the cFLT/cINN solder bridges for your transducer's frequency.
+2. **Flash the firmware:** open [`firmware/TUSS4470_arduino/TUSS4470_arduino.ino`](https://github.com/Neumi/open_echo/tree/main/firmware/TUSS4470_arduino/) in the Arduino IDE, select your board and upload.
+3. **Open the interface:** open [`web_interface/echo_interface.html`](https://github.com/Neumi/open_echo/tree/main/web_interface/) in Chrome, Edge or Opera.
+4. **Connect:** over USB (Connect button), or with the UNO R4 WiFi over its `OpenEcho-xxxx` WiFi network.
+
+The [getting started guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi.
+
+UNO R4 WiFi with a Raymarine CPT-S transducer, shown on a tablet over WiFi:
+
+<img alt="UNO R4 WiFi with the v3.2 shield and a CPT-S transducer, echogram on a tablet over WiFi" src="documentation/images/uno_R4_CPTS_wifisetup.jpg" width="700">
 
 ### Getting the Hardware
 
 1. **Elecrow (Pre-Built):** Buy a fully assembled and tested board here: [Elecrow Open Echo TUSS4470](https://www.elecrow.com/open-echo-tuss4470-development-shield.html)
-2. **Build Your Own:** Order the [Hardware Files](https://github.com/neumi/open_echo/tree/main/TUSS4470_shield_002/TUSS4470_shield_hardware/TUSS4470_shield) from your preferred PCB manufacturer (JLCPCB recommended).
+2. **Build Your Own:** Order the [hardware files](https://github.com/Neumi/open_echo/tree/main/hardware/) from your preferred PCB manufacturer. Ready-made production files for JLCPCB are in [`hardware/production/`](https://github.com/Neumi/open_echo/tree/main/hardware/production/).
 3. **Directly from me (Germany/EU):** If Elecrow is out of stock or you want to reduce shipping costs within Germany, email me at: `openechoes@gmail.com`.
 
 > **Note:** All profits go directly toward supporting the project. Please understand that I can only provide support if you order the boards directly from me or Elecrow.
 
-## Open Echo Interface Software
+## Repository Layout
 
-The [Python Interface Software](documentation/getting_started/desktop_interface.md) connects to boards running the RAW Data Firmware. It serves as a simple backend to view live echograms and output TCP depth data streams. (Configuration tweaking directly from the UI will be added later).
+| Folder | What it is |
+|---|---|
+| [`hardware/`](https://github.com/Neumi/open_echo/tree/main/hardware/) | KiCad 10 project of the v3.2 shield, components and production files |
+| [`firmware/`](https://github.com/Neumi/open_echo/tree/main/firmware/TUSS4470_arduino/) | Firmware 3.2 for Uno R3, UNO R4 WiFi and UNO R4 Minima |
+| [`web_interface/`](https://github.com/Neumi/open_echo/tree/main/web_interface/) | The browser interface (`echo_interface.html`) and the optional Python bridge |
+| [`documentation/`](https://github.com/Neumi/open_echo/tree/main/documentation/) | Images for the documentation |
+| [`deprecated/`](https://github.com/Neumi/open_echo/tree/main/deprecated/) | Previous boards and software, including the **v2 shield** with its PyQt interface |
+| [`development/`](https://github.com/Neumi/open_echo/tree/main/development/) | Experiments in progress (phased array, Doppler, reverse engineering) |
 
-Live echogram in water (6x speed):  
+## Open Echo Interface
+
+The interface runs in the browser and talks to the Arduino over Web Serial (USB), or over the network to the UNO R4 WiFi or the optional [Python bridge](https://github.com/Neumi/open_echo/blob/main/web_interface/README.md). It shows a live echogram with the detected depth, water temperature and drive voltage, lets you change all sonar settings at runtime, and can record, replay, map depths with a GPS and send NMEA depth to a chart plotter. More in the [web interface README](https://github.com/Neumi/open_echo/blob/main/web_interface/README.md).
+
+Live echogram in water (6x speed, recorded with the previous Python interface):  
 <img alt="Software running with live echo data" src="documentation/images/echogram_fast.gif" width="600">
-
-*(Static raw data waterfall chart available [here](documentation/images/echo_software_screenshot.jpg))*
 
 ## Test Results: Baltic Sea
 
-Tested using a built-in 150 kHz SEAFARER transducer, powered at 15-20 V via an MT3608 boost converter from USB. Data capture in the plots begins at the bottom.
+Recorded with the previous **v2 shield** and a built-in 150 kHz SEAFARER transducer, powered at 15–20 V via an MT3608 boost converter from USB (the v3.2 shield drives up to ≈ 34 V). Data capture in the plots begins at the bottom.
 
 <table>
   <tr>
@@ -106,7 +131,7 @@ Open Echo has been tested with multiple transducers. Here is a curated list of t
 | Encapsulated Transducers | ⭐ | Good for short-range testing at higher frequencies | 200-400kHz | ?m / ?m | 9-18€ | [Link](https://de.aliexpress.com/item/4000389134890.html) |
 | Small PZT Only | ⭐ | Bare component, only for raw experimentation | 200kHz | 0.2m / ?m | 10€ | [Link](https://de.aliexpress.com/item/1005007032482539.html) |
 
-> **Note:** The range values were measured using the TUSS4470 shield on an Arduino Uno with an MT3608 boost converter set to 20V for `vDRV`. Consider them approximate.
+> **Note:** The range values were measured with the v2 shield on an Arduino Uno, with an MT3608 boost converter set to 20 V for `vDRV`. The v3.2 shield drives up to ≈ 34 V, so expect at least these ranges. Consider them approximate.
 
 > **Tip:** Lower frequencies propagate farther, while higher frequencies produce narrower beams and more detailed echoes. For bathymetry, the first four options work best. Most commercial marine-grade transducers are suitable as long as they operate between 40 and 1000 kHz.
 
@@ -153,6 +178,7 @@ If you use `open_echo` in your work or research, please cite the project:
   year         = {2026},
   publisher    = {GitHub},
   journal      = {GitHub Repository},
-  howpublished = {\url{[https://github.com/Neumi/open_echo](https://github.com/Neumi/open_echo)}},
-  note         = {ORCID: [https://orcid.org/0009-0003-9829-8959](https://orcid.org/0009-0003-9829-8959)}
+  howpublished = {\url{https://github.com/Neumi/open_echo}},
+  note         = {ORCID: https://orcid.org/0009-0003-9829-8959}
 }
+```

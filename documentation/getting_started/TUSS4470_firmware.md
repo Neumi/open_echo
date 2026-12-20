@@ -1,9 +1,14 @@
 ---
 layout: default
-title: TUSS4470 Firmware
+title: TUSS4470 Firmware (v2)
 parent: Getting Started
-nav_order: 2
+nav_order: 12
 ---
+
+> [!WARNING]
+> **This page is about the previous v2 shield (deprecated).** For the current v3.2 shield, see the
+> [getting started guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md).
+
 
 # Getting Started with Arduino TUSS4470 Firmware
 
@@ -26,7 +31,7 @@ The Arduino firmware initializes the TUSS4470 device and manages the ultrasonic 
 1. Open the Arduino IDE.
 2. Select your Arduino UNO board and the correct COM port.
 3. Set the configuration as described below.
-4. Load the firmware sketch [TUSS4470_arduino.ino](https://github.com/neumi/open_echo/tree/main/TUSS4470_shield_002/arduino/TUSS4470_arduino/TUSS4470_arduino.ino).
+4. Load the firmware sketch [TUSS4470_arduino.ino](https://github.com/neumi/open_echo/tree/main/deprecated/TUSS4470_shield_002/arduino/TUSS4470_arduino/TUSS4470_arduino.ino).
 5. Upload the sketch to the Arduino UNO.
 
 

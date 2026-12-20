@@ -1,9 +1,14 @@
 ---
 layout: default
-title: TUSS4470 Hardware
+title: TUSS4470 Hardware (v2)
 parent: Getting Started
-nav_order: 1
+nav_order: 11
 ---
+
+> [!WARNING]
+> **This page is about the previous v2 shield (deprecated).** For the current v3.2 shield, see the
+> [getting started guide](https://github.com/Neumi/open_echo/blob/main/GETTING_STARTED.md).
+
 
 # Open Echo TUSS4470 Shield Getting Started Guide
 
@@ -20,7 +25,7 @@ Upload one of the provided example sketches to explore different features of the
 Use the Python software to see the echoes.
 
 ### Ordering
-If you need the hardware, you can order it using the [Hardware Files](https://github.com/neumi/open_echo/tree/main/TUSS4470_shield_002/TUSS4470_shield_hardware/TUSS4470_shield) from a board + SMT house ([JLC recommended](https://jlcpcb.com/?from=Neumi)).
+If you need the hardware, you can order it using the [Hardware Files](https://github.com/neumi/open_echo/tree/main/deprecated/TUSS4470_shield_002/TUSS4470_shield_hardware/TUSS4470_shield) from a board + SMT house ([JLC recommended](https://jlcpcb.com/?from=Neumi)).
 
 They can also be bought as a complete and tested set directly from Elecrow: https://www.elecrow.com/open-echo-tuss4470-development-shield.html
 
