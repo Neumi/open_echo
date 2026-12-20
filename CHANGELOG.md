@@ -1,6 +1,23 @@
 # TUSS4470 Arduino Shield – Changelog
 
-## v3.2 (December 2026) – changes since v3 (August 2026 production run)
+## Coming from v2?
+
+Most boards in use are **v2**. v3 (August 2026) was a small prototype run that added the on-board
+boost converter; v3.2 is the first production version. Compared with v2, v3.2 has:
+
+- an on-board **boost converter** (≈ 34.8 V from the Arduino's 5 V, switched by D7) instead of an
+  external supply on VIN / XT30 or an MT3608 module,
+- **VDRV up to ≈ 34 V** with jumper J2 (v2: TUSS4470 regulator only, max. 20 V),
+- **VDRV measurement on A1** and an **NTC temperature input on A2** (v2: nothing on A1/A2),
+- **filter capacitors on solder bridges** for 40 / 200 / 600 / 1000 kHz (v2: pin-header jumpers
+  for 40 / 200 kHz + CUSTOM),
+- a **pluggable 3-pin transducer terminal** (SIG −, SIG +, SHIELD) instead of a 2-pin header,
+- the TUSS4470 logic supply on **IOREF** (v2: fixed 5 V), and mounting holes.
+
+The TUSS4470 is wired to the same Arduino pins (D2, D3, D8–D13, A0), so firmware 3.2 also runs on
+v2 boards (with `VDRV_SENSE 0` and `NTC_SENSE 0`).
+
+## v3.2 (December 2026) – changes since v3 (August 2026 prototype run)
 
 Board outline (69.0 × 53.8 mm), 2 layers, Arduino UNO R3 pinout, TUSS4470 front end
 and filter jumpers JP2–JP9 are unchanged.

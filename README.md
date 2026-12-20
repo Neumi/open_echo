@@ -39,14 +39,15 @@ The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R
 | **Measurements** | echo on A0, drive voltage (VDRV) on A1, water temperature (NTC) on A2, the Arduino's own 5 V |
 | **Connection** | USB (all boards); WiFi access point on the UNO R4 WiFi |
 
-What changed from the previous v2 board, and how to set the jumpers, is explained in the [getting started guide](GETTING_STARTED.md#2-whats-new-in-the-v32-hardware). The full list of changes is in the [changelog](CHANGELOG.md).
+**Have a v2 board?** Firmware 3.2 and the web interface work on v2 boards too (the TUSS4470 uses the same Arduino pins); the [getting started guide](GETTING_STARTED.md) has notes for v2 wherever it differs. What changed from v2 to v3.2 is explained [there](GETTING_STARTED.md#2-whats-new-in-v32-compared-to-v2). The full list of changes is in the [changelog](CHANGELOG.md).
 
 ## Getting Started
 
 1. **Set the jumpers:** J8 on "boost", J2 fitted for maximum range, and close the cFLT/cINN solder bridges for your transducer's frequency.
-2. **Flash the firmware:** open [`firmware/TUSS4470_arduino/TUSS4470_arduino.ino`](firmware/TUSS4470_arduino/) in the Arduino IDE, select your board and upload.
-3. **Open the interface:** open [`web_interface/echo_interface.html`](web_interface/) in Chrome, Edge or Opera.
-4. **Connect:** over USB (Connect button), or with the UNO R4 WiFi over its `OpenEcho-xxxx` WiFi network.
+2. **Connect the transducer** to J9: the wire carrying the signal (the core of a coax cable) to **SIG +**, the coax shield to **SIG −**.
+3. **Flash the firmware:** open [`firmware/TUSS4470_arduino/TUSS4470_arduino.ino`](firmware/TUSS4470_arduino/) in the Arduino IDE, select your board and upload.
+4. **Open the interface:** open [`web_interface/echo_interface.html`](web_interface/) in Chrome, Edge or Opera.
+5. **Connect:** over USB (Connect button), or with the UNO R4 WiFi over its `OpenEcho-xxxx` WiFi network.
 
 The [getting started guide](GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi.
 

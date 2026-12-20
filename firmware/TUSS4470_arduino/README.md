@@ -1,7 +1,8 @@
 # Open Echo firmware 3.2
 
-Firmware for the Open Echo TUSS4470 shield v3.2. One sketch for three boards: the Arduino IDE builds the right
-code for the board selected under **Tools → Board**.
+Firmware for the Open Echo TUSS4470 shield v3.2, which also runs on **v2 shields** (the TUSS4470 uses the same
+Arduino pins; set `VDRV_SENSE 0` and `NTC_SENSE 0` in `settings.h`, since v2 has nothing on A1 and A2). One
+sketch for three boards: the Arduino IDE builds the right code for the board selected under **Tools → Board**.
 
 | Board | Connection | How a ping is sent |
 |---|---|---|
@@ -121,3 +122,4 @@ reading is ratiometric and needs no correction.
 | UNO R4 WiFi over USB | **Known problem:** while the USB port is open, the main loop stalls for 10 s on each pass (the WiFi library's command timeout), so only about one ping per 10 s arrives. Under investigation. |
 | UNO R4 Minima | Compiles; not yet run on a board. |
 | NTC input | Not yet tested with a real NTC. |
+| v2 shield | Same TUSS4470 pins as v3.2 (checked in both KiCad schematics); not yet run on a v2 board with this firmware. |

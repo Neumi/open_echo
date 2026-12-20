@@ -6,9 +6,12 @@
 > [main folder of the repository](../../README.md); start with its
 > [getting started guide](../../GETTING_STARTED.md).
 >
-> Everything here is kept so that v2 boards stay usable and the information isn't lost.
-> **Don't flash firmware 3.2 on a v2 board**: the pinout is different (v2 has no boost converter on
-> D7 and no VDRV/NTC inputs on A1/A2). Use the sketches in [`arduino/`](arduino/) instead.
+> **v2 boards can use the new firmware 3.2 and the web interface** (recommended): the TUSS4470 is
+> wired to the same Arduino pins. Set `VDRV_SENSE 0` and `NTC_SENSE 0` in `settings.h`, because v2
+> has nothing on A1 and A2. The [getting started guide](../../GETTING_STARTED.md) has notes for v2
+> boards wherever they differ (power supply, filter jumpers, transducer header).
+>
+> The old firmware and software below are kept so the information isn't lost.
 
 ## How v2 differs from v3.2
 
@@ -18,8 +21,9 @@
 | Filter capacitors (cINN / cFLT) | Pin-header jumpers: 40 / 200 kHz + CUSTOM | Solder bridges: 40 / 200 / 600 / 1000 kHz |
 | Transducer connector | 2.54 mm pin header | Pluggable 3-pin terminal (SIG −, SIG +, SHIELD) |
 | Measurements | Echo on A0 only | Echo on A0, VDRV on A1, NTC temperature on A2 |
-| Arduino | Uno R3 (an R4 sketch exists in [`arduino/TUSS4470_arduino_r4`](arduino/TUSS4470_arduino_r4/)) | Uno R3, UNO R4 WiFi, UNO R4 Minima (one sketch) |
-| Software | [`echo_interface.py`](echo_interface.py) (PyQt) and the [`web/`](web/) FastAPI app | `web_interface/echo_interface.html` in the browser |
+| Arduino pins of the TUSS4470 | D2, D3, D8–D13, A0 | Same, plus D7 (boost), A1 (VDRV), A2 (NTC) |
+| Firmware | The old sketches in [`arduino/`](arduino/), or **firmware 3.2** (with `VDRV_SENSE 0`, `NTC_SENSE 0`) | Firmware 3.2: Uno R3, UNO R4 WiFi, UNO R4 Minima (one sketch) |
+| Software | [`echo_interface.py`](echo_interface.py) (PyQt) and the [`web/`](web/) FastAPI app, or the new web interface with firmware 3.2 | `web_interface/echo_interface.html` in the browser |
 
 ## What's in this folder
 

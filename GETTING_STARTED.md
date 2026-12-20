@@ -8,10 +8,15 @@ send the depth to a chart plotter.
 This guide covers the **v3.2 hardware**, the **firmware 3.2** (one sketch for the Arduino Uno R3
 and the UNO R4 WiFi / Minima) and the **web interface**.
 
+> **Have a v2 board?** Most Open Echo shields in use are v2, and almost everything here applies to
+> them too: the firmware 3.2 and the web interface work on v2 boards (the TUSS4470 is wired to the
+> same Arduino pins). Look for the **v2 board** notes: they explain what's different, mainly the
+> power supply, the filter jumpers and two settings in the firmware.
+
 **Contents**
 
 1. [What you need](#1-what-you-need)
-2. [What's new in the v3.2 hardware](#2-whats-new-in-the-v32-hardware)
+2. [What's new in v3.2 (compared to v2)](#2-whats-new-in-v32-compared-to-v2)
 3. [Setting up the board (jumpers and connectors)](#3-setting-up-the-board)
 4. [Flashing the firmware](#4-flashing-the-firmware)
 5. [Uno R3 or UNO R4 WiFi: what's different for you](#5-uno-r3-or-uno-r4-wifi-whats-different-for-you)
@@ -25,7 +30,11 @@ and the UNO R4 WiFi / Minima) and the **web interface**.
 
 ## 1. What you need
 
-- The **Open Echo shield v3.2**.
+- The **Open Echo shield v3.2**, or a **v2** shield.
+- **v2 board only:** a supply for the transmitter, because v2 has no boost converter: 12–28 V on
+  the XT30 connector, up to 12 V through the Arduino's VIN, or an MT3608 boost module (see the
+  [v2 guide](deprecated/TUSS4470_shield_002/README.md#power-supply-options)). The v3.2 shield makes
+  its transmit voltage from USB by itself.
 - An **Arduino Uno R3** (or a compatible clone), an **Arduino UNO R4 WiFi**, or an **Arduino UNO R4 Minima**.
 - A **transducer**. For a first test, a 40 kHz car parking sensor is the easiest: the firmware's
   defaults are set up for it. Real sonar transducers (e.g. 150 kHz, 200 kHz) work too; you set
@@ -36,34 +45,39 @@ and the UNO R4 WiFi / Minima) and the **web interface**.
 
 ---
 
-## 2. What's new in the v3.2 hardware
+## 2. What's new in v3.2 (compared to v2)
 
-If you're new to Open Echo, you can skim this section. If you have a v3 board (the August 2026
-production run), these are the changes that matter for you. The full list, part by part, is in
-[CHANGELOG.md](CHANGELOG.md).
+If you're new to Open Echo, you can skim this section. Most boards in use are **v2**, so this
+section compares v3.2 with v2. In between there was **v3**, a small prototype run (August 2026)
+that added the on-board boost converter; the full part-by-part list of changes from v3 to v3.2 is
+in [CHANGELOG.md](CHANGELOG.md).
 
 ### Higher transmit voltage: up to about 34 V instead of 20 V
 
 The TUSS4470 drives the transducer with a voltage called **VDRV**. A higher VDRV means a louder
 ping, so you see weaker echoes and deeper bottoms.
 
-- **v3:** VDRV came only from the TUSS4470's internal regulator, which tops out at about 20 V.
+- **v2 (and v3):** VDRV comes only from the TUSS4470's internal regulator, which tops out at
+  about 20 V, and never above the supply you feed in.
 - **v3.2:** with the jumper **J2 "high_vDRV"** fitted, VDRV is fed straight from the boost
   converter (through R5 and the diode D1). That gives about **34 V**. The 10 µF capacitor C21
-  stores the energy for each ping (v3 had 2 µF).
+  stores the energy for each ping (v2 and v3 had 2 µF).
 
-Without J2, the board works like v3: the internal regulator sets VDRV (5–20 V, chosen in the
+Without J2, the board works like v2: the internal regulator sets VDRV (5–20 V, chosen in the
 interface).
 
 > **What this means for you:** fit J2 for maximum range. Pings get louder, but the transducer
 > also rings longer after each ping, so the "blind zone" right below the transducer grows a bit.
 > If you need to see very shallow depths, leave J2 off and use a lower drive voltage.
 
-### The boost converter is switched by the Arduino (pin D7)
+### On-board boost converter, switched by the Arduino (pin D7)
 
-The boost converter turns the Arduino's 5 V into about 34.8 V (VPWR) for the transmitter.
+The boost converter turns the Arduino's 5 V into about 34.8 V (VPWR) for the transmitter, so the
+shield runs from USB alone.
 
-- **v3:** it was always on.
+- **v2:** no boost converter. The transmitter supply comes from the Arduino's VIN pin (max. 12 V),
+  the XT30 connector (max. 28 V), or an MT3608 boost module soldered on by hand.
+- **v3:** added the boost converter, always on.
 - **v3.2:** pin **D7** switches it. It is **off until the firmware turns it on**: a 100k
   resistor (R10) holds it off while the Arduino starts or is being programmed. The firmware 3.2
   turns it on at start-up. The **"BOOST" LED (D4)** shows when it is running.
@@ -73,7 +87,7 @@ The boost converter turns the Arduino's 5 V into about 34.8 V (VPWR) for the tra
 
 ### VDRV is measured and shown in the interface
 
-The Arduino measures VDRV on pin **A1** before every ping (divider R8/R9, 750k/62k), and the
+New in v3.2 (v2 has nothing on A1). The Arduino measures VDRV on pin **A1** before every ping (divider R8/R9, 750k/62k), and the
 interface shows it next to the depth, on the Sonar view, top right. That lets you see whether
 the drive capacitor is full and whether your supply is OK.
 
@@ -84,7 +98,7 @@ VDRV would be a few % off. The measured 5 V is shown in the interface's log at s
 
 ### Water temperature input (NTC) on A2
 
-The new connector **J4 "NTC"** takes a temperature sensor (an NTC thermistor). Many modern
+New in v3.2 (v2 has nothing on A2). The connector **J4 "NTC"** takes a temperature sensor (an NTC thermistor). Many modern
 transducers have one built in. The temperature is shown next to the depth in the interface.
 
 - The firmware is set up for a **10k NTC** (B = 3950). For a **5k NTC**, change
@@ -94,16 +108,19 @@ transducers have one built in. The temperature is shown next to the depth in the
 
 ### Works with 3.3 V Arduinos and clones
 
-The TUSS4470's logic supply now follows the Arduino's **IOREF** pin (solder jumper **JP1 "uREF"**,
+On v2 the TUSS4470's logic runs on a fixed 5 V. On v3.2 it follows the Arduino's **IOREF** pin (solder jumper **JP1 "uREF"**,
 bridged to IOREF by default). On 5 V boards like the Uno R3 and UNO R4 nothing changes. On 3.3 V
 boards, the shield's logic then runs at 3.3 V, so its signals match the Arduino's.
 
 ### Smaller changes you'll notice
 
-- **Transducer connector J9:** a pluggable 3-pin terminal (DORABO DB2ERC, 3.81 mm) instead of
-  the 2.54 mm pin header. You screw the transducer wires into the plug and plug it in.
-- **Power input J1:** a 2-pin screw terminal (3.5 mm) instead of the XT30 connector.
-- **Supply select J8:** chooses where the transmitter supply comes from (see the next section).
+- **Filter capacitors:** solder bridges for 40, 200, 600 and 1000 kHz (v2: pin-header jumpers
+  for 40 kHz, 200 kHz and a CUSTOM position). See [section 3](#3-setting-up-the-board).
+- **Transducer connector J9:** a pluggable 3-pin terminal (DORABO DB2ERC, 3.81 mm) with SIG −,
+  SIG + and SHIELD, instead of v2's 2-pin 2.54 mm header. You screw the transducer wires into the
+  plug and plug it in.
+- **Power input J1:** a 2-pin screw terminal (3.5 mm) instead of the XT30 connector, for up to 40 V.
+- **Supply select J8:** chooses boost or external supply (v2's 3-pin selector chose XT30 or VIN).
   **It has no jumper from the factory: you must fit one.**
 - **Mounting holes:** three 3 mm holes.
 - The power LED is dimmer (less current).
@@ -120,14 +137,30 @@ Before the first power-up, check these jumpers and connectors:
 |---|---|---|
 | **J8 "vINN_SELECT"** (3 pins) | Selects the transmitter supply (VPWR). Middle pin = VPWR (via diode D5). | **Jumper on pins 2–3: boost converter** (normal use, ≈ 34 V from the Arduino's 5 V). Jumper on pins 1–2: external supply from J1 instead. **No jumper = no VPWR, the shield can't transmit.** |
 | **J2 "high_vDRV"** (2 pins) | Feeds VDRV straight from VPWR (≈ 34 V). | Fit it for maximum range. Leave it open to use the TUSS4470's internal regulator (5–20 V). |
-| **J9 "TRANSDUCER"** | Transducer connection, labelled **SIG −**, **SIG +** and **SHIELD** (TUSS4470 OUTB, OUTA and signal ground SGND). | Connect the two transducer wires to SIG − and SIG +, and a cable shield (if there is one) to SHIELD. |
-| **cFLT and cINN** (solder bridges, 4 each) | Filter capacitors of the TUSS4470's receiver, one per frequency: 40, 200, 600 and 1000 kHz (printed next to them). | **Close the bridge for your transducer's frequency in both groups** with a blob of solder. Only one per group. See below. |
+| **J9 "TRANSDUCER"** | Transducer connection, labelled **SIG −**, **SIG +** and **SHIELD** (TUSS4470 OUTB, OUTA and signal ground SGND). | **SIG + always gets the wire that carries the signal.** Two-wire transducer (coax): core → SIG +, shield → SIG −. Three wires (signal, return, separate shield): signal → SIG +, return → SIG −, shield → SHIELD. See below. |
+| **cFLT and cINN** (solder bridges, 4 each) | Filter capacitors of the TUSS4470's receiver, sized for 40, 200, 600 and 1000 kHz (printed next to them). Bridges can be combined. | **Close the bridge(s) for your transducer's frequency in both groups** with a blob of solder: the matching one for a listed frequency, or **several combined** for frequencies in between (their capacitors add up). See below. |
 | **J1** | External supply input (only used with J8 on 1–2). | Leave it empty for normal use. |
 | **J4 "NTC"** | Temperature sensor. | Connect the transducer's NTC wires, if it has one. |
 | **JP1 "uREF"** (solder jumper) | Logic supply: IOREF (default) or fixed 5 V. | Leave as it is. |
 
 > **Tip:** start with a 40 kHz parking sensor, J8 on 2–3 and J2 open. Once that works, fit J2
 > and try your real transducer.
+
+### Connecting the transducer (J9)
+
+**SIG + always gets the wire that carries the signal.**
+
+- **Two wires, coax cable** (most sonar transducers): the **core** goes to **SIG +**, the **shield**
+  (the braid around it) to **SIG −**. Leave SHIELD empty.
+- **Two plain wires** (e.g. a parking sensor or a bare piezo): one to SIG +, the other to SIG −. If one of
+  them is connected to the transducer's metal case or outer face, put that one on SIG −.
+- **Three wires** (signal, return and a separate cable shield): signal → **SIG +**, return → **SIG −**,
+  shield → **SHIELD**.
+
+> **Why it matters:** the coax shield is there to keep interference (mains hum, motors) off the signal
+> wire. Connected the wrong way round, the shield carries the signal instead, and the echogram gets much
+> noisier and weaker. [This v2 recording](documentation/images/powerline_noise.jpg) shows a transducer
+> wired wrong (left half) and right (right half).
 
 ### Choosing the filter capacitors (cFLT and cINN)
 
@@ -152,6 +185,21 @@ close enough.
 > **Check your board:** a wrong or missing filter capacitor doesn't damage anything, but makes the
 > echoes weak or noisy. If the echoes are much weaker than expected, check these bridges first.
 
+### v2 board
+
+The v2 shield is set up differently; the [v2 guide](deprecated/TUSS4470_shield_002/README.md) has
+pictures of everything below.
+
+| Part | What to do on v2 |
+|---|---|
+| **Supply selector** (3-pin header next to the XT30, printed "XT30 / VDRV / VIN") | Jumper on **XT30 + middle** for a supply on the XT30 connector (max. 28 V), or **VIN + middle** to use the Arduino's VIN (max. 12 V). With an MT3608 boost module, leave the jumper off: its output goes to the **middle pin**, its input to the Arduino's 5 V and GND. Without a supply, the shield can't transmit. |
+| **cFLT and cINN jumpers** (pin headers) | Put the jumpers on **40 kHz** or **200 kHz** in both groups. **CUSTOM** holds extra capacitors: from the factory they're chosen so that CUSTOM + 200 kHz together give **150 kHz**. |
+| **Transducer header** (2 pins) | Same rule as on v3.2: the signal wire (coax core) goes to the **bottom** pin (OUTA, like SIG + on v3.2), the coax shield to the **top** pin (OUTB, like SIG −). |
+| **Firmware settings** | Set `VDRV_SENSE` and `NTC_SENSE` to `0`, see [section 8](#8-firmware-settings-settingsh). |
+
+In the interface, leave **Transmit → Driver supply** on *TUSS4470 (regulated)* (the default) and choose
+a drive voltage of up to 20 V, but not higher than your supply voltage.
+
 ---
 
 ## 4. Flashing the firmware
@@ -170,6 +218,9 @@ on all supported boards: the Arduino IDE picks the right code for the board you 
 
 You don't need to change anything in the code for a first test. All sonar settings (frequency,
 range, gain, …) can be changed later in the interface.
+
+> **v2 (or v3) board?** Change two or three lines in `settings.h` before uploading, see
+> [section 8](#8-firmware-settings-settingsh). Everything else is the same.
 
 > **Board not supported?** The firmware stops with an error message when compiled for a board it
 > doesn't know. Supported: ATmega328P boards (Uno R3 and clones), UNO R4 WiFi, UNO R4 Minima.
@@ -320,19 +371,22 @@ upload again.
 
 | Setting | Default | When to change it |
 |---|---|---|
-| `BOOST_ENABLE` | `1` | Set to `0` if VPWR comes from an external supply (J8 on 1–2) and the boost should stay off. |
+| `BOOST_ENABLE` | `1` | Set to `0` if VPWR comes from an external supply (J8 on 1–2) and the boost should stay off. On v2 it doesn't matter (D7 isn't connected). |
 | `VDRV_DIV_TOP_K`, `VDRV_DIV_BOTTOM_K` | `750`, `62` | Only for v3 boards: `75`, `10` (the v3 divider measures the supply input, not VDRV). |
 | `VCC_AUTO` | `1` | Measures the Arduino's real 5 V to correct the VDRV reading. `0` = use the fixed `ADC_VREF_X100`. |
 | `VCC_TRIM_X1000` | `1000` | Fine-tune the 5 V measurement to a multimeter: `1000 × meter / reported`. Example: meter 4.70 V, log says 4.62 V → `1017`. |
 | `NTC_R25_OHM`, `NTC_BETA` | `10000`, `3950` | Your NTC's resistance at 25 °C and its B value (from its datasheet). For a 5k NTC: `5000`. |
-| `NTC_SENSE`, `VDRV_SENSE` | `1` | `0` = don't measure, send "not measured". |
+| `NTC_SENSE`, `VDRV_SENSE` | `1` | `0` = don't measure, send "not measured". **v2 boards: set both to `0`** (A1 and A2 aren't connected, so the readings would be random). |
 | `WIFI_ENABLE` | `1` | UNO R4 WiFi only. `0` = no WiFi. |
 | `WIFI_AP_SSID`, `WIFI_AP_PASSWORD` | `"OpenEcho"`, `"openecho"` | Network name (4 characters from the board's ID are added) and password (8–63 characters). |
 | `DEFAULT_…` | | Power-on defaults, used until you "Save to sonar" from the interface. |
 
-> **Using a v3 board with firmware 3.2?** It works: D7 isn't connected on v3, so switching it
-> does nothing. Change the two divider values above, otherwise VDRV is shown wrong. v3 has no
-> NTC input, so temperature shows "not measured".
+> **Using a v2 board with firmware 3.2?** It works: the TUSS4470 uses the same Arduino pins. Set
+> `VDRV_SENSE 0` and `NTC_SENSE 0` (v2 has nothing on A1 and A2). D7 isn't connected on v2, so
+> `BOOST_ENABLE` does nothing. The interface then shows VDRV and temperature as "not measured".
+>
+> **Using a v3 board?** Also works: D7 isn't connected on v3 either. Change the two divider values
+> above to `75` and `10`, otherwise VDRV is shown wrong, and set `NTC_SENSE 0` (v3 has no NTC input).
 
 ---
 
@@ -340,6 +394,8 @@ upload again.
 
 | Problem | Likely cause and fix |
 |---|---|
+| v2 board: no echoes at all | No transmit supply: check the jumper on the supply selector and the supply on XT30 / VIN (or the MT3608). Also check the transducer wiring and the cFLT/cINN jumpers. |
+| v2 board: VDRV or temperature show random values | Set `VDRV_SENSE 0` and `NTC_SENSE 0` in `settings.h` and upload again. |
 | No echoes at all, BOOST LED off | Old firmware (doesn't switch D7), or `BOOST_ENABLE` is 0. Flash firmware 3.2. |
 | No echoes, BOOST LED on | No jumper on **J8**: VPWR has no supply. Fit it on pins 2–3. Also check the transducer wiring on J9 and the frequency setting. |
 | VDRV much lower than expected (≈ 34 V with J2) | Pings too close together: the capacitor doesn't recharge. Use a longer pause between pings, or "Wait for full charge". On an UNO R4 on USB, the lower 5 V (≈ 4.75 V) may also limit the boost; powering the R4 through VIN (6–24 V) uses its own 5 V regulator instead of the USB diode, which usually gives a higher 5 V. |

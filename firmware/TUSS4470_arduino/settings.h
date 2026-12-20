@@ -18,7 +18,7 @@
 
 // VDRV monitor on A1: divider VDRV -> R8 (top) -> A1 -> R9 (bottom) -> GND, in kOhm.
 // Shield v3.2: 750k / 62k (measures VDRV). Shield v3: 75k / 10k (measures vINN after D5).
-// Set VDRV_SENSE to 0 to send "not measured" instead.
+// Set VDRV_SENSE to 0 to send "not measured" instead. Shield v2: set 0 (nothing on A1).
 #define VDRV_SENSE           1
 #define VDRV_DIV_TOP_K       750UL
 #define VDRV_DIV_BOTTOM_K    62UL
@@ -39,7 +39,8 @@
 
 // NTC on A2 (shield v3.2 connector J4): 10k pull-up to VDD, NTC to GND. Ratiometric,
 // valid as long as the shield's VDD (IOREF) equals the ADC reference (Uno: both 5 V).
-// Set NTC_SENSE to 0 to send "not measured" instead. Without an NTC the reading is
+// Set NTC_SENSE to 0 to send "not measured" instead (shield v2 and v3: set 0, A2 is not
+// connected there, so the reading would be random). Without an NTC the reading is
 // reported as "not measured" automatically.
 #define NTC_SENSE            1
 #define NTC_PULLUP_OHM       10000.0f
