@@ -1,6 +1,6 @@
 #pragma once
 // =====================================================================
-// Open Echo build settings and power-on defaults.
+// Open Echo build settings and power-on defaults (Uno R3, UNO R4 WiFi, UNO R4 Minima).
 //
 // Everything in the DEFAULTS section can be changed at runtime from the
 // PC interface and stored in EEPROM ("Save to EEPROM"). Saved settings
@@ -28,10 +28,11 @@
 // The ADC measures A1 against the Arduino's own 5 V, which on USB is often 4.6-4.9 V and
 // drops further while the boost converter charges: VDRV then reads several volts too high.
 // VCC_AUTO 1 = measure the real 5 V every few pings and use it (ADC_VREF_X100 is then only
-// the fallback). It uses the ATmega328P's internal 1.1 V bandgap, which varies a few %
-// from chip to chip. For an exact value measure the 5 V pin with a meter and set
-// VCC_TRIM_X1000 = 1000 * meter / reported, e.g. the meter says 4.70 V and the startup
-// message says 4.62 V: 1000 * 470 / 462 = 1017.
+// the fallback). Uno R3: ATmega328P internal 1.1 V bandgap. UNO R4: the RA4M1's 1.43 V
+// internal reference and the board's own 5 V divider (as the R4 core's analogReference()).
+// These internal references vary a few % from chip to chip. For an exact value measure the
+// 5 V pin with a meter and set VCC_TRIM_X1000 = 1000 * meter / reported, e.g. the meter says
+// 4.70 V and the startup message says 4.62 V: 1000 * 470 / 462 = 1017.
 #define VCC_AUTO             1
 #define VCC_TRIM_X1000       1000UL
 
@@ -46,13 +47,33 @@
 #define NTC_EVERY_PINGS      16         // temperature changes slowly: measure every N pings
 
 // ---------------------- SERIAL (compile-time only) ----------------------
-// Must be exact at 16 MHz and fast enough to stream one byte per 13 us:
-// 1000000 or 2000000. Must match the baud rate selected in the interface.
+// Uno R3: must be exact at 16 MHz and fast enough to stream one byte per 13 us:
+// 1000000 or 2000000. UNO R4: the same value is used for Serial (the R4 sends each ping
+// after it is sampled, so a slower rate only lowers the ping rate). Must match the baud
+// rate selected in the interface.
 #define UART_BAUD 1000000UL
+
+// ---------------------- WIFI (UNO R4 WiFi only, compile-time) ----------------------
+// The UNO R4 WiFi opens its own WiFi network (access point). Connect the computer to it,
+// open echo_interface.html and enter WIFI_AP_IP as the bridge address (Settings -> Bridge).
+// Serial over USB keeps working at the same time. Other boards ignore this section.
+#define WIFI_ENABLE          1
+#define WIFI_AP_SSID         "OpenEcho"      // 4 hex digits from the board's MAC are added: "OpenEcho-1A2B"
+#define WIFI_AP_PASSWORD     "openecho"      // 8 to 63 characters (WPA2), or "" for an open network
+#define WIFI_AP_CHANNEL      6
+#define WIFI_AP_IP           192, 168, 4, 1
+// The R4's WiFi chip (ESP32-S3) is connected through a 115200 baud UART: about 10 KB/s.
+// A 1800-sample ping is ~1.8 KB, so the sonar pings about 4-5 times per second while
+// the interface is connected over WiFi. Fewer samples per ping = more pings per second.
+#define WIFI_WRITE_CHUNK     1024            // bytes per write to the WiFi chip
 
 // ---------------------- LIMITS ----------------------
 #define MIN_SAMPLES          100
-#define MAX_SAMPLES          20000    // 260 ms at 13 us/sample (~190 m in water)
+#if defined(ARDUINO_UNOR4_WIFI) || defined(ARDUINO_UNOR4_MINIMA)
+#define MAX_SAMPLES          12000    // UNO R4: one ping is buffered in RAM (32 KB). 156 ms (~115 m in water)
+#else
+#define MAX_SAMPLES          20000    // Uno R3: streamed, no buffer. 260 ms at 13 us/sample (~190 m in water)
+#endif
 #define MIN_DRIVE_FREQ       20000UL
 #define MAX_DRIVE_FREQ       1000000UL
 // Up to this frequency the burst pulses are counted by an interrupt while
