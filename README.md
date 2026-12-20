@@ -50,9 +50,9 @@ What changed from the previous v2 board, and how to set the jumpers, is explaine
 
 The [getting started guide](GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi.
 
-UNO R4 WiFi with a Raymarine CPT-S transducer, shown on a tablet over WiFi:
+UNO R4 WiFi with a Raymarine CPT-S transducer:
 
-<img alt="UNO R4 WiFi with the v3.2 shield and a CPT-S transducer, echogram on a tablet over WiFi" src="documentation/images/uno_R4_CPTS_wifisetup.jpg" width="700">
+<img alt="UNO R4 WiFi with the v3.2 shield and a CPT-S transducer" src="documentation/images/uno_R4_CPTS_wifisetup.jpg" width="700">
 
 ### Getting the Hardware
 
