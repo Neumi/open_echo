@@ -528,7 +528,7 @@ static uint8_t checkStatus() {
 }
 
 // ADC reference (the board's 5 V) in 10 mV: measured every few pings with VCC_AUTO,
-// else the fixed ADC_VREF_X100. On USB the 5 V is often only 4.6-4.9 V, which made VDRV read high.
+// else the fixed ADC_VREF_X100. The real 5 V differs from board to board (R4 on USB ~4.75 V, R3 up to 5.2 V).
 static uint16_t vrefX100 = ADC_VREF_X100;
 
 // "<prefix>4.62<suffix>" -- for messages that carry a voltage

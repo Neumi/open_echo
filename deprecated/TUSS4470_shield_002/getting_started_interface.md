@@ -20,7 +20,7 @@ The application is intended primarily as a testing and development tool, but is 
 ### 1. Create and activate a virtual environment
 
 ```bash
-cd open_echo/TUSS4470_shield_002
+cd open_echo/deprecated/TUSS4470_shield_002
 python3 -m venv venv 
 source venv/bin/activate 
 ```

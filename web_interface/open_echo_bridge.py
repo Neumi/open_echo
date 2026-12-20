@@ -298,7 +298,7 @@ class SerialDevice(Device):
 
 class UdpDevice(Device):
     """Listens on a UDP port. Commands go back to whoever sent the last datagram
-    (same behaviour as the ESP bridges and the PyQt interface)."""
+    (same behaviour as the ESP bridges)."""
 
     kind = "udp"
 
@@ -356,7 +356,7 @@ class UdpDevice(Device):
 # =============================================================================
 class UdpForward:
     """Sends a device's byte stream to host:port. Datagrams that come back from that host
-    are written to the device, so another bridge (or the PyQt interface) can control the board."""
+    are written to the device, so another bridge can control the board."""
 
     def __init__(self, bridge: "Bridge", device: Device, target: tuple):
         self.bridge, self.device, self.target = bridge, device, target
@@ -832,7 +832,7 @@ def main():
                    help="extra UDP listener the browser can pick (repeatable)")
     g = ap.add_argument_group("network outputs")
     g.add_argument("--forward-udp", type=parse_hostport, metavar="HOST:PORT",
-                   help="also send the sonar stream to another bridge / the PyQt interface (commands come back)")
+                   help="also send the sonar stream to another bridge (commands come back)")
     g.add_argument("--nmea-tcp", type=int, default=10110, metavar="PORT", help="NMEA depth TCP server port, 0 = off")
     g.add_argument("--nmea-udp", type=parse_hostport, action="append", default=[], metavar="HOST:PORT",
                    help="also send NMEA depth via UDP, e.g. 255.255.255.255:10110 (repeatable)")

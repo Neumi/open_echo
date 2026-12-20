@@ -25,8 +25,9 @@
 // ADC reference = AVcc, in 10 mV (500 = 5.00 V). Only used with VCC_AUTO 0, or as the
 // fallback when the 5 V can't be measured.
 #define ADC_VREF_X100        500UL
-// The ADC measures A1 against the Arduino's own 5 V, which on USB is often 4.6-4.9 V and
-// drops further while the boost converter charges: VDRV then reads several volts too high.
+// The ADC measures A1 against the Arduino's own 5 V, which differs from board to board
+// (UNO R4 on USB ~4.7-4.8 V behind its input diode, Uno R3 often 5.0-5.2 V): with a fixed
+// 5.00 V, VDRV then reads a few % off.
 // VCC_AUTO 1 = measure the real 5 V every few pings and use it (ADC_VREF_X100 is then only
 // the fallback). Uno R3: ATmega328P internal 1.1 V bandgap. UNO R4: the RA4M1's 1.43 V
 // internal reference and the board's own 5 V divider (as the R4 core's analogReference()).

@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "open_echo")(type "KiCad")(uri "${KIPRJMOD}/components/open_echo.pretty")(options "")(descr "Open Echo project footprints"))
+)

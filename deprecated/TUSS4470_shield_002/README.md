@@ -1,4 +1,59 @@
-# Open Echo TUSS4470 Shield Getting Started Guide
+# Open Echo TUSS4470 Shield v2 (deprecated)
+
+> [!WARNING]
+> **This is the old shield version 002 and its software. It is no longer developed.**
+> The current version is the **v3.2 shield** with firmware 3.2 and the web interface. It is in the
+> [main folder of the repository](../../README.md); start with its
+> [getting started guide](../../GETTING_STARTED.md).
+>
+> Everything here is kept so that v2 boards stay usable and the information isn't lost.
+> **Don't flash firmware 3.2 on a v2 board**: the pinout is different (v2 has no boost converter on
+> D7 and no VDRV/NTC inputs on A1/A2). Use the sketches in [`arduino/`](arduino/) instead.
+
+## How v2 differs from v3.2
+
+| | v2 (this folder) | v3.2 (current) |
+|---|---|---|
+| Drive voltage (VDRV) | External: Arduino VIN (≤ 12 V), XT30 (≤ 28 V), or an add-on MT3608 boost module | On-board boost converter, up to ≈ 34 V with jumper J2, switched by D7 |
+| Filter capacitors (cINN / cFLT) | Pin-header jumpers: 40 / 200 kHz + CUSTOM | Solder bridges: 40 / 200 / 600 / 1000 kHz |
+| Transducer connector | 2.54 mm pin header | Pluggable 3-pin terminal (SIG −, SIG +, SHIELD) |
+| Measurements | Echo on A0 only | Echo on A0, VDRV on A1, NTC temperature on A2 |
+| Arduino | Uno R3 (an R4 sketch exists in [`arduino/TUSS4470_arduino_r4`](arduino/TUSS4470_arduino_r4/)) | Uno R3, UNO R4 WiFi, UNO R4 Minima (one sketch) |
+| Software | [`echo_interface.py`](echo_interface.py) (PyQt) and the [`web/`](web/) FastAPI app | `web_interface/echo_interface.html` in the browser |
+
+## What's in this folder
+
+| Folder / file | What it is |
+|---|---|
+| [`TUSS4470_shield_hardware/TUSS4470_shield/`](TUSS4470_shield_hardware/TUSS4470_shield/) | KiCad project and production files of the v2 shield |
+| [`arduino/TUSS4470_arduino/`](arduino/TUSS4470_arduino/) | RAW data firmware for the Uno ([guide](getting_started_TUSS4470_firmware.md)) |
+| [`arduino/TUSS4470_arduino_r4/`](arduino/TUSS4470_arduino_r4/) | Same for the UNO R4 WiFi |
+| [`arduino/NMEA_DBT_OUT/`](arduino/NMEA_DBT_OUT/) | Firmware that outputs depth as NMEA 0183 DBT instead of raw data |
+| [`echo_interface.py`](echo_interface.py) | PyQt desktop interface ([guide](getting_started_interface.md)) |
+| [`web/`](web/) | Browser interface served by Python ([guide](getting_started_web_interface.md)) |
+| [`UART_UDP_relay.py`](UART_UDP_relay.py) | Relays the serial data to UDP |
+
+## Capabilities and powering (from the former main README)
+
+* **Capabilities:** drives transducers from 40–1000 kHz, filters the signal and sends raw echo
+  data to the computer. It captures 1800 samples at 13.2 µs per sample (about 18 m range in water,
+  8-bit resolution). Delays can be added in the code to reach further.
+* **Firmware:** the RAW data firmware sends the echoes for processing on the computer; the NMEA
+  firmware sends NMEA 0183 DBT depth directly (to a PC, a Pixhawk or marine electronics).
+* **Interface:** the Python desktop software shows a live echogram and streams the depth over TCP.
+* **Network:** a Pico W implementation (software only, in
+  [`deprecated/PICOW2040_TUSS4470`](../PICOW2040_TUSS4470/)) sends the raw data over UDP to the
+  Python interface.
+* **Tested range:** more than 50 m in water, with a 150 kHz Seafarer transducer powered at 15–20 V
+  from an MT3608 boost module on USB. The range values in the transducer table of the main README
+  were measured this way.
+* **Powering:** VDRV comes from the Arduino's VIN pin, the external XT30 connector, or an MT3608
+  boost converter module that steps the USB 5 V up (soldered on by hand, see below).
+
+---
+
+# Getting started (v2)
+
 
 The TUSS4470 is an ultrasonic driver and receiver IC designed for seamless interaction with ultrasonic transducers. The TUSS4470 Arduino Shield is a development board that enables quick evaluation of the TUSS4470's features using the Arduino UNO platform.
 

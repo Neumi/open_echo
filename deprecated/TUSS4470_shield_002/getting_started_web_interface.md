@@ -22,7 +22,7 @@ It displays ultrasonic echo data in real-time in the browser using a waterfall c
 ### 1. Create and activate a virtual environment
 
 ```bash
-cd open_echo/TUSS4470_shield_002/web
+cd open_echo/deprecated/TUSS4470_shield_002/web
 python3 -m venv venv 
 source venv/bin/activate 
 ```

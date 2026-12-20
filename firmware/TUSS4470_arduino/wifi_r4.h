@@ -309,7 +309,7 @@ static void httpRespond(HttpSlot &s) {
     snprintf(body, sizeof(body),
       "<!DOCTYPE html><meta charset=utf-8><title>Open Echo</title><body style=\"font-family:sans-serif\">"
       "<h1>Open Echo sonar (%s)</h1><p>Firmware %s. On this computer, open "
-      "<b>development/TUSS4470_shield_003/web_interface/echo_interface.html</b> (as a file, in Chrome or Edge), "
+      "<b>web_interface/echo_interface.html</b> in the open_echo repository (as a file), "
       "go to the <b>Settings</b> tab and enter <b>%s</b> as the address in the <b>Bridge</b> box.</p></body>",
       BOARD_NAME, FW_VERSION, apIpStr);
     httpReply(s, "200 OK", "text/html; charset=utf-8", body);

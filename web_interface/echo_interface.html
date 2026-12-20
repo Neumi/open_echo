@@ -1,6 +1,6 @@
 <!doctype html>
 <!--
-  Open Echo -- browser interface for the Open Echo TUSS4470 sonar (protocol v2, arduino/TUSS4470_arduino/protocol.h),
+  Open Echo -- browser interface for the Open Echo TUSS4470 sonar (protocol v3, firmware/TUSS4470_arduino/protocol.h),
   with optional depth mapping. Single self-contained file: open it directly (file://) or host it on GitHub Pages.
   Needs a Chromium browser (Chrome, Edge, Opera) on desktop for Web Serial. Replays and the simulator work everywhere.
 
@@ -8,9 +8,10 @@
   computer it runs on, also to browsers on other computers. Bridge devices appear in the same port lists as Web
   Serial ports ("… · bridge"). The bridge also forwards the depth as NMEA over TCP/UDP and can record on its side.
   Settings → Bridge sets its address; when the page is opened from a bridge, that bridge is used automatically.
+  The UNO R4 WiFi firmware answers the same bridge API on its own access point (bridge address 192.168.4.1).
 
   Sonar mode (default):
-    live echogram + current ping, all firmware settings, record/replay (.oerec, same format as echo_interface.py),
+    live echogram + current ping, all firmware settings, record/replay (.oerec, also written by open_echo_bridge.py),
     dual-frequency transducers (pings alternate between two settings sets, shown side by side),
     depth to a chart plotter as NMEA 0183 over a second serial port, built-in sonar simulator.
 
@@ -26,7 +27,7 @@
   .oemap raw log format (little-endian):
     magic "OEMAP1\n\0" (8 bytes), then records:
       timestamp  f64   unix time in seconds when the bytes arrived
-      source     u8    1 = sonar bytes (protocol v2 stream, as received)
+      source     u8    1 = sonar bytes (protocol stream, as received)
                        2 = GPS bytes (NMEA text, as received)
                        3 = metadata (UTF-8 JSON: sound speed, transducer depth, ...)
       length     u32
@@ -638,7 +639,7 @@
 'use strict';
 
 // =============================================================================
-// Sonar protocol -- mirror of arduino/TUSS4470_arduino/protocol.h
+// Sonar protocol -- mirror of firmware/TUSS4470_arduino/protocol.h
 // =============================================================================
 const PROTO_VERSION = 3;     // firmware 3.0; protocol v2 (firmware 2.x) is still understood
 const PKT_ECHO = 0x01, PKT_SETTINGS = 0x02, PKT_TEXT = 0x03, PKT_REG = 0x04;
@@ -1256,7 +1257,7 @@ class NmeaBridgeOut {
   async close() { if (this.ws) this.ws.close(); }
 }
 
-// Recording / replay of the sonar stream -- same .oerec format as echo_interface.py
+// Recording / replay of the sonar stream -- same .oerec format as open_echo_bridge.py
 //   magic, then per packet: timestamp f64 LE, length u32 LE, raw packet bytes
 const REC_MAGIC = new Uint8Array([0x4F, 0x45, 0x52, 0x45, 0x43, 0x32, 0x0A, 0x00]); // "OEREC2\n\0"
 
@@ -2240,7 +2241,7 @@ const APPLY_ORDER = Object.keys(PARAM_IDS).filter(n => n in PARAMS);
 // TUSS4470 register fields shown as plain settings. The raw registers (bpf_reg, bpf2_reg, logamp_reg,
 // dev_ctrl2, vdrv_reg) are the real device settings; these widgets only read and write bits of them.
 // -----------------------------------------------------------------------------
-// Power-on defaults of the firmware (mirror of arduino/TUSS4470_arduino/settings.h)
+// Power-on defaults of the firmware (mirror of firmware/TUSS4470_arduino/settings.h)
 const FW_DEFAULTS = {
   num_samples: 1800, blindzone: 450, depth_mode: 1, sw_threshold: 128, tuss_threshold: 0x1F, bpf_reg: 0x00, lna_gain: 1,
   drive_freq: 40000, burst_pulses: 16, adc_prescaler: 16, ping_interval: 10, streaming: 1, vdrv_reg: 0x0F,
@@ -5186,16 +5187,16 @@ function redraw() {
       if (!P.ascanWrap.hidden) drawAscan(c, P, maxDepth, k, step);
       if (i === 2) {
         const [a, b] = [S.ch[0].depthM, S.ch[1].depthM];
-        P.label.textContent = 'A − B' + (a !== null && b !== null ? ` · depth A − B ${((a - b) * k).toFixed(4)} ${unit}` : '') +
+        P.label.textContent = 'A − B' + (a !== null && b !== null ? ` · depth A − B ${((a - b) * k).toFixed(2)} ${unit}` : '') +
           `\nred = stronger at A (${fmtKHz(pair ? pair[0] : S.ch[0].freq)}) · blue = stronger at B (${fmtKHz(pair ? pair[1] : S.ch[1].freq)})` +
           '\nline: A depth · dashed: B depth';
       } else if (S.dualView) {
         P.label.textContent = `${i ? 'B' : 'A'} · ${fmtKHz(pair ? pair[i] : c.freq)}` +
-          (c.depthM !== null ? ` · ${(c.depthM * k).toFixed(4)} ${unit}` : '') + (S.dualView && i === DUAL.primary ? '  ◆' : '');
+          (c.depthM !== null ? ` · ${(c.depthM * k).toFixed(2)} ${unit}` : '') + (S.dualView && i === DUAL.primary ? '  ◆' : '');
       }
     }
     const pc = prim();
-    $('depthLabel').textContent = pc.depthM !== null ? `${(pc.depthM * k).toFixed(4)} ${unit}` : '---';
+    $('depthLabel').textContent = pc.depthM !== null ? `${(pc.depthM * k).toFixed(2)} ${unit}` : '---';
     const f = pc.latest, extra = [];
     if (f && f.temperature !== null) extra.push(`${f.temperature.toFixed(1)} °C`);
     if (f && f.driveVoltage !== null) extra.push(`VDRV ${f.driveVoltage.toFixed(1)} V`);
@@ -5211,7 +5212,7 @@ function updateReadout() {
   const [unit, k] = units();
   const pc = prim();
   const fresh = pc.latest && sonar() && pc.depthM !== null;
-  $('mapDepth').textContent = fresh ? `${((pc.depthM + draftM()) * k).toFixed(4)} ${unit}` : '---';
+  $('mapDepth').textContent = fresh ? `${((pc.depthM + draftM()) * k).toFixed(2)} ${unit}` : '---';
   const st = S.nmea.st;
   const age = st.t ? Date.now() / 1000 - st.t : Infinity;
   if (st.valid && st.lat !== null && age < 5) {
