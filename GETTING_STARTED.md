@@ -293,7 +293,8 @@ install.
    the same computer, but not with the UNO R4 WiFi over WiFi (see [section 7](#7-connecting-the-uno-r4-wifi-over-wifi)).
 2. **Connect:** plug in the Arduino, press **Connect** (top of the page) and choose the
    Arduino's port. Next time, the page reconnects to it by itself (Settings → Devices →
-   *Connect automatically*).
+   *Connect automatically*). Over WiFi or through a bridge, see
+   [Connecting over the network](#connecting-over-the-network-bridge-address) below.
 3. **Check the log** (Settings tab → Advanced → Log). After connecting you should see (the Uno R3
    restarts when the page connects; an R4 shows these at power-up, or when connecting over WiFi):
    - `Open Echo firmware 3.2 (Uno R3)` (or `UNO R4 WiFi` / `UNO R4 Minima`),
@@ -301,6 +302,29 @@ install.
    - the TUSS4470 chip check. A warning here usually means a wiring or jumper problem.
 4. **Watch the echogram:** the Sonar tab shows every ping as a column. The bottom appears as a
    strong line; the detected depth is shown top right, with the **temperature** and **VDRV**.
+
+### Connecting over the network (bridge address)
+
+Besides USB, the page can reach a sonar over the network: an **UNO R4 WiFi** on its own WiFi, or an
+Arduino on another computer that runs the [Python bridge](web_interface/README.md). Both are set in
+one place: **Settings tab → Bridge → Bridge address**.
+
+- **UNO R4 WiFi:** the address is preset to **`192.168.4.1`**, the board's address on its own WiFi.
+  Connect your computer to the board's `OpenEcho-xxxx` WiFi, and within a few seconds the sonar
+  appears in the Sonar port list as *Open Echo UNO R4 WiFi · bridge*. Details in
+  [section 7](#7-connecting-the-uno-r4-wifi-over-wifi).
+- **Python bridge on another computer:** replace the address with that computer's IP address and
+  the bridge's port, e.g. **`192.168.1.50:8080`** (8080 is the bridge's default port; the bridge
+  prints its address when it starts). On the same computer: `localhost:8080`.
+- **Then:** pick the device in the Sonar port list (the ones from the network end in "· bridge")
+  and press **Connect**. With *Connect automatically* on, the page does this by itself.
+
+The line below the address shows the state: connected (with the number of devices), or not
+reachable. The address is remembered. If you only use USB, the preset doesn't get in the way: the
+page simply finds no sonar there. Clear the field to switch it off completely.
+
+> **Hosted page:** <https://neumi.github.io/open_echo/app/> can only use a bridge on the same
+> computer (`localhost`). For an UNO R4 WiFi or a bridge on another computer, open the HTML file.
 
 ### The settings you'll use first
 
@@ -345,7 +369,8 @@ NMEA over the network), see [web_interface/README.md](web_interface/README.md).
 3. Open **`web_interface/echo_interface.html` as a file** from your computer (double-click).
    *The hosted version at neumi.github.io can't connect over WiFi: it's served over HTTPS, and
    browsers block connections from HTTPS pages to devices on the local network.*
-4. Go to **Settings → Bridge**, and enter **`192.168.4.1`** as the address.
+4. Nothing to enter: **Settings → Bridge → Bridge address** is preset to **`192.168.4.1`**. (If
+   you changed it earlier, enter `192.168.4.1` again.)
 5. The sonar appears in the port list as *Open Echo UNO R4 WiFi · bridge*, and the page connects.
 
 Everything works as over USB, including changing and saving settings.
@@ -401,6 +426,14 @@ upload again.
 | VDRV much lower than expected (≈ 34 V with J2) | Pings too close together: the capacitor doesn't recharge. Use a longer pause between pings, or "Wait for full charge". On an UNO R4 on USB, the lower 5 V (≈ 4.75 V) may also limit the boost; powering the R4 through VIN (6–24 V) uses its own 5 V regulator instead of the USB diode, which usually gives a higher 5 V. |
 | "WARN VDRV was not fully charged before the burst" | Same as above: longer pause, 20 mA recharge current, or "Wait for full charge". |
 | Temperature "not measured" | No NTC connected, or it's open / shorted. Normal without an NTC. |
+| **No echo, only the ping at the top** | Work through these in order: **(1)** *Transmit → Frequency* must match the transducer (check its datasheet, or use **⋯ → Resonance finder**). **(2)** The cFLT/cINN bridges (v2: jumpers) must match that frequency, see [section 3](#choosing-the-filter-capacitors-cflt-and-cinn). **(3)** Transducer wiring: signal to SIG +, shield to SIG −. **(4)** The transducer must touch the water: in air, a marine transducer barely works. An in-hull transducer needs to be bonded to the hull without air (oil, epoxy or a water-filled tube). **(5)** Enough range: *Samples per ping* × 13 µs must reach the bottom (1800 samples ≈ 17 m). |
+| **Weak echo** (bottom only faintly visible) | Raise the drive voltage: fit J2 on v3.2, or a higher *Drive voltage* (up to 20 V; on v2 also a higher supply). Use more *Pulses per burst* (default 16, try 24–32, max. 63) and a higher *Amplifier gain*. Check that VDRV (top right) stays up; if it drops, use a longer pause between pings. In very shallow water, check that the bottom isn't hidden in the *Blind zone*. |
+| **Bottom lost right below the transducer** | The transducer still rings after the ping. Make the *Blind zone* just long enough to cover the ringing, and use fewer pulses or a lower drive voltage (leave J2 off) for shallow water. |
+| **Noisy echogram** (speckles, stripes, a grainy background) | Usually interference on the transducer cable. **(1)** Check the wiring first: a swapped coax (shield on SIG +) makes it much noisier. **(2)** Use coax cable for anything longer than about 10 cm, with the shield on SIG − (or SHIELD for 3-wire transducers). **(3)** Power: a laptop on its charger, cheap USB chargers or USB hubs can couple in noise. Try the laptop on battery, or another charger. **(4)** Keep the transducer cable away from motors, inverters, LED drivers and the boat's power cables. **(5)** Set *Band-pass filter* to your frequency and *Filter width* to narrower. **(6)** Lower the *Amplifier gain* if the whole picture is bright. |
+| **Regular stripes or a hum pattern** | Mains hum (50/60 Hz) or a switching power supply. Same as above: coax shield on SIG −, laptop on battery, cable away from chargers and inverters. |
+| **Short spikes that look like echoes** | Recharging the drive capacitor while echoes come in can add small spikes. Turn on *Quiet listening* (Transmit) and give it a long enough pause between pings. |
+| **Several bottoms at 2×, 3× the depth** | Multiple reflections (bottom → surface → bottom), normal in shallow water with a hard bottom. The first one is the real depth; lower the drive voltage or gain to make the copies fainter. |
+| **Echo jumps around or disappears while moving** | Air bubbles under the transducer (from the bow wave or propeller), or the transducer tilts too much. Mount it where the water flows smoothly, deep enough, and pointing straight down. |
 | The page can't find the Arduino | Use Chrome, Edge or Opera. Close the Arduino IDE's Serial Monitor (only one program can use the port). |
 | UNO R4 WiFi: no `OpenEcho-xxxx` network | Check that you compiled for *UNO R4 WiFi* (not Minima), and that `WIFI_ENABLE` is 1. The log shows "WiFi access point … is on" at start-up. |
 | UNO R4 WiFi: page doesn't connect over USB | Known problem, see [section 5](#5-uno-r3-or-uno-r4-wifi-whats-different-for-you). Use WiFi for now. |

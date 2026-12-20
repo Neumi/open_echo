@@ -18,7 +18,7 @@ For hardware setup and flashing the firmware, see the [getting started guide](..
 | | How | Needs |
 |---|---|---|
 | **USB, directly** | Open `echo_interface.html`, press **Connect**, pick the Arduino's port. | Chrome, Edge or Opera on a desktop computer (Web Serial). |
-| **UNO R4 WiFi, over its own WiFi** | Join the board's `OpenEcho-xxxx` network, open `echo_interface.html` **as a file**, enter `192.168.4.1` under **Settings → Bridge**. | Any modern browser. |
+| **UNO R4 WiFi, over its own WiFi** | Join the board's `OpenEcho-xxxx` network, open `echo_interface.html` **as a file**, the bridge address `192.168.4.1` (**Settings → Bridge**) is preset. | Any modern browser. |
 | **Through the Python bridge** | Run `open_echo_bridge.py` on the computer the board is plugged into, open `http://<that-computer>:8080`. | Python 3 on the bridge computer, any browser on the viewing device (also tablets and phones). |
 
 All three work the same way inside the page: the sonar appears in the port list, and every setting can be
@@ -50,7 +50,7 @@ The **log** (**Settings → Advanced → Log**) shows the firmware's messages: t
 1. Power the board. A WiFi network **`OpenEcho-xxxx`** appears (password **`openecho`**).
 2. Connect the computer to it.
 3. Open `echo_interface.html` from this folder **as a file**.
-4. **Settings → Bridge**: enter **`192.168.4.1`**. The sonar appears as *Open Echo UNO R4 WiFi · bridge* and
+4. **Settings → Bridge**: the address **`192.168.4.1`** is preset (enter it again if you changed it). The sonar appears as *Open Echo UNO R4 WiFi · bridge* and
    connects.
 
 Over WiFi the board sends about 5 pings per second at 1800 samples, because of its internal 115200 baud link
@@ -69,7 +69,8 @@ the network (the bridge prints the address). The bridge's serial ports appear in
 `… · bridge`. Pick one and press **Connect**.
 
 A page opened from a bridge uses that bridge automatically. A page opened as a file can use one too:
-**Settings → Bridge → Bridge address**, e.g. `localhost:8080`.
+**Settings → Bridge → Bridge address**: replace the preset `192.168.4.1` (the UNO R4 WiFi) with the bridge's
+address and port, e.g. `localhost:8080` on the same computer or `192.168.1.50:8080` on another one.
 
 ### Typical setups
 
@@ -141,18 +142,13 @@ home network. Use `--host 127.0.0.1` to allow only this computer, or keep the br
 
 ### How it fits together
 
-```
- Arduino ─USB─┐                                   ┌─ browser (Web Serial, standalone)
-              │                                   │
- Arduino ─USB─┤                                   │
- GPS ─────────┤  open_echo_bridge.py  ──WebSocket─┼─ browser on this computer
- UDP source ──┤   · serves the page               ├─ browser on another computer / tablet
- bridge (UDP)─┘   · recording                     │
-                  · NMEA TCP/UDP ──► OpenCPN      └─ …
-                  · UDP forward ──► another bridge
+Three typical setups: USB directly, the UNO R4 WiFi over its own WiFi, and a boat setup where a small computer
+runs the bridge, records, and shares the sonar with any number of browsers and a chart plotter.
 
- UNO R4 WiFi (own access point, same API) ──WebSocket── browser
-```
+<img alt="Open Echo setups: USB, UNO R4 WiFi, and the Python bridge on a boat" src="../documentation/images/open_echo_setups.png">
+
+Two more variants the bridge supports: a device that sends the sonar stream over UDP (`--sonar udp:5005`), and
+bridge to bridge across networks (`--forward-udp`), see [Typical setups](#typical-setups).
 
 ### HTTP / WebSocket API
 
