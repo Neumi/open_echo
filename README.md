@@ -6,7 +6,7 @@
 
 An ongoing open-source hardware and software project for building sonar systems for testing, boating, bathymetry, and research.
 
-[Getting Started Guide](GETTING_STARTED.md) | [Web Interface](web_interface/) | [Firmware](firmware/TUSS4470_arduino/) | [Hardware Files](hardware/) | [Changelog](CHANGELOG.md) | [Discord](https://discord.com/invite/rerCyqAcrw)
+[Getting Started Guide](GETTING_STARTED.md) | [Live App](https://neumi.github.io/open_echo/app/) | [Web Interface](web_interface/) | [Firmware](firmware/TUSS4470_arduino/) | [Hardware Files](hardware/) | [Changelog](CHANGELOG.md) | [Discord](https://discord.com/invite/rerCyqAcrw)
 
 ## Overview
 
@@ -46,7 +46,7 @@ The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R
 1. **Set the jumpers:** J8 on "boost", J2 fitted for maximum range, and close the cFLT/cINN solder bridges for your transducer's frequency.
 2. **Connect the transducer** to J9: the wire carrying the signal (the core of a coax cable) to **SIG +**, the coax shield to **SIG −**.
 3. **Flash the firmware:** open [`firmware/TUSS4470_arduino/TUSS4470_arduino.ino`](firmware/TUSS4470_arduino/) in the Arduino IDE, select your board and upload.
-4. **Open the interface:** open [`web_interface/echo_interface.html`](web_interface/) in Chrome, Edge or Opera.
+4. **Open the interface** in Chrome, Edge or Opera: the [live app](https://neumi.github.io/open_echo/app/) (USB), or the file [`web_interface/echo_interface.html`](web_interface/) (USB and WiFi).
 5. **Connect:** over USB (Connect button), or with the UNO R4 WiFi over its `OpenEcho-xxxx` WiFi network.
 
 The [getting started guide](GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi.
@@ -77,6 +77,8 @@ UNO R4 WiFi with a Raymarine CPT-S transducer:
 ## Open Echo Interface
 
 The interface runs in the browser and talks to the Arduino over Web Serial (USB), or over the network to the UNO R4 WiFi or the optional [Python bridge](web_interface/README.md). It shows a live echogram with the detected depth, water temperature and drive voltage, lets you change all sonar settings at runtime, and can record, replay, map depths with a GPS and send NMEA depth to a chart plotter. More in the [web interface README](web_interface/README.md).
+
+**Try it now:** the [live app](https://neumi.github.io/open_echo/app/) runs in your browser without installing anything. Without hardware, its simulation shows how it works. With a board, it connects over USB. For the UNO R4 WiFi over WiFi, use the HTML file instead: browsers don't let a page from the web reach devices on the local network.
 
 The interface with a dual-frequency Raymarine CPT-S transducer, tested in air (UNO R4 WiFi over WiFi, 4× speed). The first half runs at 80 kHz; halfway through, the frequency was switched to 200 kHz by hand:
 
