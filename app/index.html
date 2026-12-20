@@ -1,11 +1,17 @@
 <!doctype html>
 <!--
-  Open Echo -- browser interface for the Open Echo TUSS4470 sonar (protocol v2, arduino/TUSS4470_arduino/protocol.h),
+  Open Echo -- browser interface for the Open Echo TUSS4470 sonar (protocol v3, firmware/TUSS4470_arduino/protocol.h),
   with optional depth mapping. Single self-contained file: open it directly (file://) or host it on GitHub Pages.
   Needs a Chromium browser (Chrome, Edge, Opera) on desktop for Web Serial. Replays and the simulator work everywhere.
 
+  Open Echo bridge (open_echo_bridge.py, optional): serves this page and offers serial ports and UDP sources of the
+  computer it runs on, also to browsers on other computers. Bridge devices appear in the same port lists as Web
+  Serial ports ("… · bridge"). The bridge also forwards the depth as NMEA over TCP/UDP and can record on its side.
+  Settings → Bridge sets its address; when the page is opened from a bridge, that bridge is used automatically.
+  The UNO R4 WiFi firmware answers the same bridge API on its own access point (bridge address 192.168.4.1).
+
   Sonar mode (default):
-    live echogram + current ping, all firmware settings, record/replay (.oerec, same format as echo_interface.py),
+    live echogram + current ping, all firmware settings, record/replay (.oerec, also written by open_echo_bridge.py),
     dual-frequency transducers (pings alternate between two settings sets, shown side by side),
     depth to a chart plotter as NMEA 0183 over a second serial port, built-in sonar simulator.
 
@@ -21,7 +27,7 @@
   .oemap raw log format (little-endian):
     magic "OEMAP1\n\0" (8 bytes), then records:
       timestamp  f64   unix time in seconds when the bytes arrived
-      source     u8    1 = sonar bytes (protocol v2 stream, as received)
+      source     u8    1 = sonar bytes (protocol stream, as received)
                        2 = GPS bytes (NMEA text, as received)
                        3 = metadata (UTF-8 JSON: sound speed, transducer depth, ...)
       length     u32
@@ -306,8 +312,8 @@
 
 <div id="devWarn" class="banner warn" hidden role="alert"><span id="devWarnText"></span><button id="devWarnClose" title="Hide">×</button></div>
 <div id="noSerial" class="banner" hidden>
-  This browser has no Web Serial support. Use Chrome, Edge or Opera on a desktop computer to connect devices.
-  Replays, the simulation and saved surveys still work.
+  This browser has no Web Serial support. Use Chrome, Edge or Opera on a desktop computer to connect devices,
+  or connect through an Open Echo bridge (Settings → Bridge). Replays, the simulation and saved surveys still work.
 </div>
 <div id="noStorage" class="banner map-only" hidden>
   This browser does not allow saving data here (private window?). Surveys only live until the page is closed —
@@ -480,10 +486,27 @@
 
     <fieldset>
       <legend>Chart plotter output (NMEA 0183)</legend>
-      <label class="check"><input id="nmeaCheck" type="checkbox"> Send depth to a serial port (SDDBT + SDDPT, once per second)</label>
-      <div class="row"><label for="nmeaBaud">Baud rate</label>
+      <label class="check"><input id="nmeaCheck" type="checkbox"> Send depth to a chart plotter (SDDBT + SDDPT, once per second)</label>
+      <div class="row"><label for="nmeaTarget">Output</label>
+        <div class="field"><select id="nmeaTarget">
+          <option value="serial">Serial port of this computer</option>
+          <option value="bridge">Network, via the bridge (TCP / UDP)</option>
+        </select></div></div>
+      <div class="row" id="nmeaBaudRow"><label for="nmeaBaud">Baud rate</label>
         <div class="field"><select id="nmeaBaud"><option>4800</option><option>9600</option><option>38400</option><option>115200</option></select></div></div>
       <p class="hint" id="nmeaHint"></p>
+    </fieldset>
+
+    <fieldset>
+      <legend>Bridge</legend>
+      <div class="row"><label for="bridgeAddr" title="Address of a computer running open_echo_bridge.py">Bridge address</label>
+        <div class="field"><input id="bridgeAddr" type="text" spellcheck="false" placeholder="e.g. localhost:8080"></div></div>
+      <p class="hint" id="bridgeHint"></p>
+      <div class="btns">
+        <button id="bridgeRecBtn" title="Record on the bridge computer (.oerec, plus .oemap with a GPS). Keeps running when this page is closed.">Record on bridge</button>
+      </div>
+      <p class="hint" id="bridgeRecHint"></p>
+      <div id="bridgeFiles" class="hint"></div>
     </fieldset>
 
     <fieldset>
@@ -616,7 +639,7 @@
 'use strict';
 
 // =============================================================================
-// Sonar protocol -- mirror of arduino/TUSS4470_arduino/protocol.h
+// Sonar protocol -- mirror of firmware/TUSS4470_arduino/protocol.h
 // =============================================================================
 const PROTO_VERSION = 3;     // firmware 3.0; protocol v2 (firmware 2.x) is still understood
 const PKT_ECHO = 0x01, PKT_SETTINGS = 0x02, PKT_TEXT = 0x03, PKT_REG = 0x04;
@@ -1061,7 +1084,180 @@ class SerialLink extends DeviceLink {
   }
 }
 
-// Recording / replay of the sonar stream -- same .oerec format as echo_interface.py
+// =============================================================================
+// Open Echo bridge (open_echo_bridge.py)
+// =============================================================================
+// The bridge offers serial ports and UDP sources of the computer it runs on. Each device is a WebSocket
+// that carries the raw byte stream both ways, so the links below only replace Web Serial: packet parsing,
+// commands, recording and mapping stay exactly the same.
+const BRIDGE = { base: '', ok: false, info: null, list: [], byId: new Map(), err: '', own: false, files: [] };
+
+/** A bridge device in the port lists; stands in for a Web Serial port. */
+class BridgeDevice {
+  constructor(d) { this.id = d.id; this.d = d; }
+  getInfo() { return {}; }
+  get label() { return this.d.label; }
+}
+
+function bridgeAddrToBase(text) {
+  let a = (text || '').trim();
+  if (!a) return '';
+  if (!/^https?:\/\//i.test(a)) a = 'http://' + a;
+  return a.endsWith('/') ? a : a + '/';
+}
+
+function bridgeWsUrl(params) {
+  const base = new URL(BRIDGE.base, location.href);
+  base.protocol = base.protocol === 'https:' ? 'wss:' : 'ws:';
+  return new URL('ws?' + new URLSearchParams(params), base).href;
+}
+
+/** HTTPS pages (GitHub Pages) may only open unencrypted connections to this computer itself. */
+function bridgeBlocked(base) {
+  if (location.protocol !== 'https:' || !base.startsWith('http://')) return '';
+  const host = new URL(base).hostname;
+  if (['localhost', '127.0.0.1', '[::1]'].includes(host)) return '';
+  return `This page was loaded over HTTPS, so the browser blocks unencrypted connections to other computers. ` +
+         `Open ${base} instead: the bridge serves this interface too.`;
+}
+
+async function bridgeFetch(path, opts) {
+  const ctl = new AbortController();
+  const t = setTimeout(() => ctl.abort(), 2500);
+  try {
+    const r = await fetch(new URL(path, new URL(BRIDGE.base, location.href)), { ...opts, signal: ctl.signal });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return await r.json();
+  } finally { clearTimeout(t); }
+}
+
+/** Reads the bridge's device list. Returns true when the list of ports changed. */
+async function bridgeRefresh() {
+  const before = BRIDGE.list.map(d => d.id + (d.d.open ? '+' : '')).join();
+  if (!BRIDGE.base) {
+    Object.assign(BRIDGE, { ok: false, info: null, list: [], err: '' });
+  } else if ((BRIDGE.err = bridgeBlocked(BRIDGE.base))) {
+    Object.assign(BRIDGE, { ok: false, info: null, list: [] });
+  } else {
+    try {
+      const [info, devs] = await Promise.all([bridgeFetch('api/info'), bridgeFetch('api/devices')]);
+      if (info.app !== 'open_echo_bridge') throw new Error('not an Open Echo bridge');
+      BRIDGE.info = info;
+      BRIDGE.list = devs.map(d => {
+        let dev = BRIDGE.byId.get(d.id);
+        if (!dev) { dev = new BridgeDevice(d); BRIDGE.byId.set(d.id, dev); }
+        dev.d = d;
+        return dev;
+      });
+      // devices that are connected right now stay in the list even if the bridge stops listing them
+      for (const r of Object.values(ROLES)) {
+        if (r.link && r.link.port instanceof BridgeDevice && !BRIDGE.list.includes(r.link.port)) BRIDGE.list.push(r.link.port);
+      }
+      if (!BRIDGE.ok) log(`Bridge: connected to ${info.host} (${BRIDGE.base})`);
+      BRIDGE.ok = true;
+      BRIDGE.err = '';
+    } catch (e) {
+      if (BRIDGE.ok) log(`Bridge: ${BRIDGE.base} not reachable`);
+      Object.assign(BRIDGE, { ok: false, info: null, list: [] });
+      BRIDGE.err = `Bridge at ${BRIDGE.base} not reachable (${e.name === 'AbortError' ? 'timeout' : e.message}).`;
+    }
+  }
+  updateBridgeUi();
+  return before !== BRIDGE.list.map(d => d.id + (d.d.open ? '+' : '')).join();
+}
+
+/** Opens the bridge WebSocket for a link. Resolves when the connection is closed. */
+function bridgeSocket(link, role, baud, onData, onDeviceOpen) {
+  return new Promise(resolve => {
+    const dev = link.port;
+    let ws;
+    try {
+      ws = new WebSocket(bridgeWsUrl({ dev: dev.id, role, baud: String(baud) }));
+    } catch (e) {
+      link.running = false;
+      link.h.state(false, 'Bridge: ' + e.message);
+      resolve();
+      return;
+    }
+    ws.binaryType = 'arraybuffer';
+    link.ws = ws;
+    let devOpen = false;
+    ws.onmessage = e => {
+      if (typeof e.data !== 'string') { onData(new Uint8Array(e.data)); return; }
+      let m;
+      try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m.type === 'state') {
+        if (m.open && !devOpen) {
+          devOpen = true;
+          link.h.state(true, `${dev.label} · bridge ${BRIDGE.info ? BRIDGE.info.host : ''} (${m.desc})`);
+          if (onDeviceOpen) onDeviceOpen();
+        } else if (!m.open) {
+          devOpen = false;
+          link.h.message(`Bridge: ${dev.label}: ${m.desc}`);
+        }
+        if (m.fatal) ws.close();
+      } else if (m.type === 'message') {
+        link.h.message(`Bridge: ${dev.label}: ${m.desc}`);
+      }
+    };
+    ws.onclose = () => {
+      const lost = link.running;
+      link.running = false;
+      clearInterval(link.timer);
+      link.ws = null;
+      link.h.state(false, lost ? 'Connection to the bridge lost' : 'Disconnected');
+      resolve();
+    };
+  });
+}
+
+/** Sonar on a bridge device. */
+class BridgeLink extends DeviceLink {
+  constructor(dev, baud) {
+    super();
+    this.port = dev;
+    this.baud = baud;
+    this.ws = null;
+    this.done = null;
+  }
+  _write(data) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(data);
+    return true;
+  }
+  start() {
+    super.start();
+    this.done = bridgeSocket(this, 'sonar', this.baud, d => this._feed(d), () => this.requestSettings());
+  }
+  async close() {
+    this.running = false;
+    clearInterval(this.timer);
+    if (this.ws) this.ws.close();
+    if (this.done) await this.done;
+  }
+}
+
+/** Depth to chart plotters through the bridge (its TCP server / UDP targets). */
+class NmeaBridgeOut {
+  open() {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(bridgeWsUrl({ dev: 'nmea' }));
+      this.ws = ws;
+      ws.onmessage = e => {
+        let m;
+        try { m = JSON.parse(e.data); } catch (_) { return; }
+        if (m.type === 'state') (m.open ? resolve() : reject(new Error(m.desc)));
+      };
+      ws.onclose = () => { this.ws = null; reject(new Error('bridge not reachable')); };
+    });
+  }
+  sendDepth(depthM, offsetM) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) this.ws.send(new TextEncoder().encode(nmeaDepth(depthM, offsetM)));
+  }
+  async close() { if (this.ws) this.ws.close(); }
+}
+
+// Recording / replay of the sonar stream -- same .oerec format as open_echo_bridge.py
 //   magic, then per packet: timestamp f64 LE, length u32 LE, raw packet bytes
 const REC_MAGIC = new Uint8Array([0x4F, 0x45, 0x52, 0x45, 0x43, 0x32, 0x0A, 0x00]); // "OEREC2\n\0"
 
@@ -1128,6 +1324,12 @@ class ReplayLink extends DeviceLink {
   }
 }
 
+function nmeaDepth(depthM, offsetM) {
+  const ft = depthM * 3.28084, fa = depthM * 0.546807;
+  return nmea(`SDDBT,${ft.toFixed(1)},f,${depthM.toFixed(2)},M,${fa.toFixed(1)},F`) +
+         nmea(`SDDPT,${depthM.toFixed(2)},${offsetM.toFixed(2)}`);
+}
+
 /** Depth to a chart plotter: NMEA 0183 on a second serial port (USB-serial / RS-422 adapter). */
 class NmeaSerialOut {
   async open(port, baud) {
@@ -1136,10 +1338,7 @@ class NmeaSerialOut {
     this.writer = port.writable.getWriter();
   }
   sendDepth(depthM, offsetM) {
-    const ft = depthM * 3.28084, fa = depthM * 0.546807;
-    const data = nmea(`SDDBT,${ft.toFixed(1)},f,${depthM.toFixed(2)},M,${fa.toFixed(1)},F`) +
-                 nmea(`SDDPT,${depthM.toFixed(2)},${offsetM.toFixed(2)}`);
-    this.writer.write(new TextEncoder().encode(data)).catch(() => {});
+    this.writer.write(new TextEncoder().encode(nmeaDepth(depthM, offsetM))).catch(() => {});
   }
   async close() {
     try { this.writer.releaseLock(); } catch (_) { /* ignore */ }
@@ -1193,6 +1392,23 @@ class GpsSerialLink extends GpsLink {
   async close() {
     this.running = false;
     if (this.reader) { try { await this.reader.cancel(); } catch (_) { /* ignore */ } }
+    if (this.done) await this.done;
+  }
+}
+
+/** GPS on a bridge device (serial GPS on the bridge computer, or NMEA over UDP). */
+class BridgeGpsLink extends GpsLink {
+  constructor(dev, baud) {
+    super();
+    this.port = dev;
+    this.baud = baud;
+    this.ws = null;
+    this.done = null;
+  }
+  start() { this.done = bridgeSocket(this, 'gps', this.baud, d => this._feed(d)); }
+  async close() {
+    this.running = false;
+    if (this.ws) this.ws.close();
     if (this.done) await this.done;
   }
 }
@@ -1471,7 +1687,7 @@ class SimSonarLink extends DeviceLink {
     const gain = [1.5, 1, 2, 1.25][s.lna_gain] || 1;
     // at resonance the transducer rings longer and louder and sends/receives more; the filter scales what is received
     const { t: R, filt } = simResponse(s);
-    // drive capacitor: recharge C*V/I after every burst (2 µF on the shield); a partly charged one gives a weaker ping
+    // drive capacitor: recharge C*V/I after every burst (VDRV_CAP_F on the shield); a partly charged one gives a weaker ping
     const now = performance.now(), hiZ = !!(s.vdrv_reg & 0x20);
     const volts = (s.vdrv_reg & 0x0F) + 5, need = VDRV_CAP_F * volts / (s.vdrv_reg & 0x10 ? 0.02 : 0.01) * 1000 * Math.min(1, 0.3 + s.burst_pulses / 30);
     const since = this.lastPing ? now - this.lastPing - n * samplePeriod(s.adc_prescaler) * 1000 : 1e9;
@@ -1551,10 +1767,12 @@ const GPS_VENDOR_NAMES = { 0x1546: 'u-blox GPS', 0x067B: 'Prolific', 0x1199: 'Si
 const hex4 = v => v.toString(16).toUpperCase().padStart(4, '0');
 
 function portKey(port) {
+  if (port instanceof BridgeDevice) return 'bridge:' + port.id;
   const i = port.getInfo();
   return i.usbVendorId != null ? `${hex4(i.usbVendorId)}:${hex4(i.usbProductId)}` : 'serial';
 }
 function portLabel(port) {
+  if (port instanceof BridgeDevice) return `${port.label} · bridge`;
   const i = port.getInfo();
   if (i.usbVendorId == null) return 'Serial port';
   return `${VENDOR_NAMES[i.usbVendorId] || GPS_VENDOR_NAMES[i.usbVendorId] || 'USB serial'} (${portKey(port)})`;
@@ -2023,7 +2241,7 @@ const APPLY_ORDER = Object.keys(PARAM_IDS).filter(n => n in PARAMS);
 // TUSS4470 register fields shown as plain settings. The raw registers (bpf_reg, bpf2_reg, logamp_reg,
 // dev_ctrl2, vdrv_reg) are the real device settings; these widgets only read and write bits of them.
 // -----------------------------------------------------------------------------
-// Power-on defaults of the firmware (mirror of arduino/TUSS4470_arduino/settings.h)
+// Power-on defaults of the firmware (mirror of firmware/TUSS4470_arduino/settings.h)
 const FW_DEFAULTS = {
   num_samples: 1800, blindzone: 450, depth_mode: 1, sw_threshold: 128, tuss_threshold: 0x1F, bpf_reg: 0x00, lna_gain: 1,
   drive_freq: 40000, burst_pulses: 16, adc_prescaler: 16, ping_interval: 10, streaming: 1, vdrv_reg: 0x0F,
@@ -2031,7 +2249,7 @@ const FW_DEFAULTS = {
 };
 const V3_PARAMS = ['bpf2_reg', 'logamp_reg', 'dev_ctrl2', 'vdrv_wait'];
 const RAW_REGS = ['bpf_reg', 'bpf2_reg', 'logamp_reg', 'dev_ctrl2', 'vdrv_reg'];
-const VDRV_CAP_F = 2e-6;     // charge capacitor on the Open Echo shield (C6)
+const VDRV_CAP_F = 10e-6;    // VDRV reservoir capacitor on the Open Echo shield (v3.2: C21 10 µF; v3: C6 2 µF)
 
 // receive filter: one value = BPF_CONFIG_1 in bits 7:0 + the centre trim of BPF_CONFIG_2 in bits 11:8
 // (the trim only counts with bit 7, "override factory trim": datasheet table 7-2, extended range)
@@ -2524,6 +2742,11 @@ function download(blob, name) {
 // App state
 // =============================================================================
 const hasSerial = 'serial' in navigator;
+const canConnect = () => hasSerial || BRIDGE.list.length > 0;
+/** Web Serial ports of this computer plus the bridge's devices. */
+async function listSources() {
+  return [...(hasSerial ? await navigator.serial.getPorts() : []), ...BRIDGE.list];
+}
 const model = new SurveyModel();
 
 function newChan() {
@@ -2561,14 +2784,14 @@ const ROLES = {
   sonar: {
     name: 'Sonar', sel: 'sonarPort', btn: 'sonarBtn', dot: 'sonarDot', key: 'sonar_port',
     link: null, manual: false, pauseUntil: 0,
-    likely: p => p.getInfo().usbVendorId in VENDOR_NAMES,
-    make: port => new SerialLink(port, Number($('baud').value)),
+    likely: p => (p instanceof BridgeDevice ? p.d.role === 'sonar' || p.d.hint === 'sonar' : p.getInfo().usbVendorId in VENDOR_NAMES),
+    make: port => (port instanceof BridgeDevice ? new BridgeLink(port, Number($('baud').value)) : new SerialLink(port, Number($('baud').value))),
   },
   gps: {
     name: 'GPS', sel: 'gpsPort', btn: 'gpsBtn', dot: 'gpsDot', key: 'gps_port',
     link: null, manual: false, pauseUntil: 0,
-    likely: p => p.getInfo().usbVendorId in GPS_VENDOR_NAMES,
-    make: port => new GpsSerialLink(port, Number($('gpsBaud').value)),
+    likely: p => (p instanceof BridgeDevice ? p.d.role === 'gps' || p.d.hint === 'gps' : p.getInfo().usbVendorId in GPS_VENDOR_NAMES),
+    make: port => (port instanceof BridgeDevice ? new BridgeGpsLink(port, Number($('gpsBaud').value)) : new GpsSerialLink(port, Number($('gpsBaud').value))),
   },
 };
 const sonar = () => ROLES.sonar.link;
@@ -2837,8 +3060,8 @@ function wireSplitter() {
 // Connections (sonar + GPS)
 // =============================================================================
 async function refreshPorts() {
-  if (!hasSerial) return;
-  S.ports = await navigator.serial.getPorts();
+  if (!hasSerial && !BRIDGE.base) return;
+  S.ports = await listSources();
   for (const [name, r] of Object.entries(ROLES)) {
     const sel = $(r.sel);
     const prev = sel._ports && sel.selectedIndex >= 0 ? sel._ports[sel.selectedIndex] : null;
@@ -2850,7 +3073,7 @@ async function refreshPorts() {
       sel.add(new Option(portLabel(p) + (inUse ? ' — in use' : '')));
     }
     if (!S.ports.length) {
-      sel.add(new Option('No device yet — press Connect'));
+      sel.add(new Option(hasSerial ? 'No device yet — press Connect' : BRIDGE.ok ? 'No device on the bridge' : 'Bridge not reachable'));
     } else {
       const remembered = prefs.get(r.key, '');
       let i = S.ports.indexOf(r.link?.port || prev);
@@ -2893,6 +3116,7 @@ async function toggleRole(name) {
   let port = selectedPort(name);
   if (!port || portInUse(port)) {
     if (port && portInUse(port)) status(`That port is already used — pick another one for the ${r.name}.`);
+    if (!hasSerial) return;
     port = await addDevice();
     if (!port) return;
     $(r.sel).selectedIndex = S.ports.indexOf(port);
@@ -2979,11 +3203,11 @@ function setDot(name, state, text) {
 }
 
 async function autoConnect() {
-  if (!hasSerial || S.world || !$('autoconnect').checked) return;
+  if (!canConnect() || S.world || !$('autoconnect').checked) return;
   const now = performance.now();
   const wants = Object.entries(ROLES).filter(([, r]) => !r.link && !r.manual && now > r.pauseUntil && (r === ROLES.sonar || mappingOn()));
   if (!wants.length) return;
-  S.ports = await navigator.serial.getPorts();
+  S.ports = await listSources();
   // first remembered ports, then likely ones
   for (const pass of ['remembered', 'likely']) {
     for (const [name, r] of wants) {
@@ -3009,12 +3233,12 @@ function updateControls() {
       sel._special = true;
     } else if (sel._special) {
       sel._special = false;
-      if (hasSerial) { refreshPorts(); return; }
+      if (hasSerial || BRIDGE.base) { refreshPorts(); return; }
       sel.innerHTML = '';
       sel.add(new Option('No device yet — press Connect'));
     }
     $(r.btn).textContent = S.world ? 'Stop sim' : connected ? 'Disconnect' : 'Connect';
-    $(r.btn).disabled = !S.world && !connected && !hasSerial;
+    $(r.btn).disabled = !S.world && !connected && !canConnect();
     $(r.sel).disabled = connected || !S.ports.length || !!S.world || !!special;
   }
   const link = sonar();
@@ -3040,7 +3264,7 @@ function updateControls() {
   $('moreMenu').querySelector('[data-act=sim]').textContent = S.world ? 'Stop simulation' : 'Start simulation';
   $('moreMenu').querySelector('[data-act=mapping]').textContent = mappingOn() ? 'Disable depth mapping' : 'Enable depth mapping';
   resUi();
-  $('nmeaCheck').disabled = !hasSerial;
+  $('nmeaCheck').disabled = !hasSerial && !(BRIDGE.info && BRIDGE.info.nmea);
   $('rawBtn').disabled = !S.survey;
   if (!link) $('rateLabel').textContent = '';
 }
@@ -3086,7 +3310,7 @@ async function stopSim() {
   model.finish();
   await logger.flush();
   log('Simulation stopped');
-  if (hasSerial) await refreshPorts();
+  if (hasSerial || BRIDGE.base) await refreshPorts();
   else for (const r of Object.values(ROLES)) { $(r.sel).innerHTML = ''; $(r.sel).add(new Option('Web Serial not available')); }
   updateControls();
   updateMapCursor();
@@ -4542,7 +4766,17 @@ function toggleRecording() {
 async function toggleNmea() {
   const box = $('nmeaCheck');
   if (S.nmeaOut) { await S.nmeaOut.close(); S.nmeaOut = null; }
-  if (box.checked) {
+  if (box.checked && $('nmeaTarget').value === 'bridge') {
+    const out = new NmeaBridgeOut();
+    try {
+      await out.open();
+      S.nmeaOut = out;
+      log('NMEA output via the bridge');
+    } catch (e) {
+      onMessage('NMEA output via the bridge failed: ' + e.message);
+      box.checked = false;
+    }
+  } else if (box.checked) {
     let port;
     try { port = await navigator.serial.requestPort(); }
     catch (_) { box.checked = false; updateNmeaHint(); return; }
@@ -4563,14 +4797,106 @@ async function toggleNmea() {
     }
     refreshPorts();
   }
-  $('nmeaBaud').disabled = !!S.nmeaOut;
+  $('nmeaBaud').disabled = $('nmeaTarget').disabled = !!S.nmeaOut;
   updateNmeaHint();
 }
 
 function updateNmeaHint() {
-  $('nmeaHint').textContent = S.nmeaOut
-    ? 'Sending to the selected serial port.'
+  const viaBridge = $('nmeaTarget').value === 'bridge';
+  $('nmeaBaudRow').hidden = viaBridge;
+  const n = BRIDGE.info && BRIDGE.info.nmea;
+  const where = n ? [n.tcp ? `TCP port ${n.tcp} on ${BRIDGE.info.host} (${n.tcp_clients} connected)` : '', ...(n.udp || []).map(u => `UDP ${u}`)].filter(Boolean).join(', ') : '';
+  $('nmeaHint').textContent = viaBridge
+    ? (!BRIDGE.ok ? 'Connect a bridge first (Settings → Bridge).'
+      : !n ? 'NMEA output is switched off on the bridge (--nmea-tcp / --nmea-udp).'
+      : `${S.nmeaOut ? 'Sending to' : 'Sends to'} ${where}. OpenCPN: add a TCP client connection to that address.`)
+    : S.nmeaOut ? 'Sending to the selected serial port.'
     : "Pick a USB-serial or RS-422 adapter wired to the chart plotter's NMEA 0183 input.";
+}
+
+// =============================================================================
+// Bridge settings (address, recording on the bridge)
+// =============================================================================
+function updateBridgeUi() {
+  const b = BRIDGE, rec = b.info && b.info.recording;
+  $('bridgeHint').textContent = b.err ? b.err
+    : b.ok ? `Connected to ${b.info.host} (bridge ${b.info.version}${b.own ? ', this page comes from it' : ''}): ` +
+             `${b.list.length} device${b.list.length === 1 ? '' : 's'}. They appear in the Sonar${mappingOn() ? ' and GPS' : ''} port list.`
+    : 'Optional: address of a computer running open_echo_bridge.py (serial ports, UDP sources, network NMEA output, recording), or 192.168.4.1 when this computer is connected to the WiFi of an UNO R4 WiFi sonar.';
+  $('bridgeRecBtn').hidden = !b.ok || !rec;            // an UNO R4 WiFi board answers as a bridge but can't record
+  $('bridgeRecBtn').textContent = rec && rec.on ? '■  Stop recording on bridge' : '●  Record on bridge';
+  $('bridgeRecHint').textContent = !b.ok ? '' : !rec ? 'This bridge does not record: use Record in this page instead.' : rec.on
+    ? `Recording ${rec.files.join(' + ')} on ${b.info.host}: ${fmtInt(rec.packets)} sonar packets${rec.files.length > 1 ? `, ${fmtBytes(rec.gps_bytes)} GPS` : ''}.`
+    : `Recordings are saved in ${rec ? rec.dir : 'the bridge folder'} on ${b.info.host}.`;
+  const box = $('bridgeFiles');
+  box.innerHTML = '';
+  if (b.ok && b.files.length) {
+    box.append('Download: ');
+    b.files.slice(0, 8).forEach((f, i) => {
+      const a = document.createElement('a');
+      a.href = new URL('recordings/' + encodeURIComponent(f.name), new URL(b.base, location.href)).href;
+      a.textContent = `${f.name} (${fmtBytes(f.size)})`;
+      a.download = f.name;
+      if (i) box.append(', ');
+      box.append(a);
+    });
+  }
+  if ($('nmeaHint')) updateNmeaHint();
+}
+
+async function refreshBridgeFiles() {
+  if (!BRIDGE.ok || !BRIDGE.info.recording) { BRIDGE.files = []; return; }
+  try { BRIDGE.files = await bridgeFetch('api/recordings'); } catch (_) { BRIDGE.files = []; }
+}
+
+async function toggleBridgeRecording() {
+  const on = !(BRIDGE.info && BRIDGE.info.recording && BRIDGE.info.recording.on);
+  try {
+    const rec = await bridgeFetch('api/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+    if (BRIDGE.info) BRIDGE.info.recording = rec;
+    log(on ? `Bridge: recording ${rec.files.join(' + ')}` : 'Bridge: recording stopped');
+  } catch (e) {
+    onMessage('Bridge recording failed: ' + e.message);
+  }
+  await refreshBridgeFiles();
+  updateBridgeUi();
+}
+
+/** Bridge polling: device list (new ports, devices opened elsewhere), recording state. */
+async function bridgeTick() {
+  const changed = await bridgeRefresh();
+  if (BRIDGE.ok && BRIDGE.info.recording && (changed || !BRIDGE.files.length || BRIDGE.info.recording.on)) await refreshBridgeFiles();
+  updateBridgeUi();
+  if (changed) await refreshPorts();
+  updateControls();
+}
+
+async function initBridge() {
+  // opened from a bridge? Then that bridge is the default.
+  if (/^https?:$/.test(location.protocol)) {
+    try {
+      const r = await fetch('api/info', { cache: 'no-store' });
+      const info = r.ok ? await r.json() : null;
+      if (info && info.app === 'open_echo_bridge') BRIDGE.own = true;
+    } catch (_) { /* plain web server or GitHub Pages */ }
+  }
+  const saved = prefs.get('bridge_addr', '');
+  $('bridgeAddr').placeholder = BRIDGE.own ? `${location.host} (this page's bridge)` : 'e.g. localhost:8080, or 192.168.4.1 (UNO R4 WiFi)';
+  $('bridgeAddr').value = saved;
+  BRIDGE.base = bridgeAddrToBase(saved) || (BRIDGE.own ? new URL('./', location.href).href : '');
+  $('bridgeAddr').addEventListener('change', async e => {
+    prefs.set('bridge_addr', e.target.value.trim());
+    BRIDGE.base = bridgeAddrToBase(e.target.value) || (BRIDGE.own ? new URL('./', location.href).href : '');
+    BRIDGE.files = [];
+    await bridgeTick();
+    await refreshPorts();
+    autoConnect();
+  });
+  $('bridgeRecBtn').addEventListener('click', toggleBridgeRecording);
+  $('nmeaTarget').addEventListener('change', updateNmeaHint);
+  if (!hasSerial && (BRIDGE.own || saved)) $('nmeaTarget').value = 'bridge';
+  await bridgeTick();
+  setInterval(bridgeTick, 3000);
 }
 
 // =============================================================================
@@ -5537,22 +5863,25 @@ async function init() {
 
   if (location.hash === '#resonance') openRes(true);
 
+  await initBridge();
   if (hasSerial) {
     navigator.serial.addEventListener('connect', () => {
       for (const r of Object.values(ROLES)) r.manual = false;
       autoConnect();
     });
     navigator.serial.addEventListener('disconnect', () => refreshPorts());
-    await refreshPorts();
-    autoConnect();
-    setInterval(autoConnect, 3000);
   } else {
-    $('noSerial').hidden = false;
-    for (const r of Object.values(ROLES)) {
-      $(r.sel).add(new Option('Web Serial not available'));
-      $(r.sel).disabled = true;
+    $('noSerial').hidden = BRIDGE.ok;
+    if (!BRIDGE.base) {
+      for (const r of Object.values(ROLES)) {
+        $(r.sel).add(new Option('Web Serial not available'));
+        $(r.sel).disabled = true;
+      }
     }
   }
+  if (hasSerial || BRIDGE.base) await refreshPorts();
+  autoConnect();
+  setInterval(autoConnect, 3000);
 }
 
 init();
