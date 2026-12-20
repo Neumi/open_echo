@@ -22,9 +22,18 @@
 #define VDRV_SENSE           1
 #define VDRV_DIV_TOP_K       750UL
 #define VDRV_DIV_BOTTOM_K    62UL
-// ADC reference = AVcc. Measure the Arduino's 5 V pin and put the value here (in 10 mV)
-// for an exact reading: 500 = 5.00 V.
+// ADC reference = AVcc, in 10 mV (500 = 5.00 V). Only used with VCC_AUTO 0, or as the
+// fallback when the 5 V can't be measured.
 #define ADC_VREF_X100        500UL
+// The ADC measures A1 against the Arduino's own 5 V, which on USB is often 4.6-4.9 V and
+// drops further while the boost converter charges: VDRV then reads several volts too high.
+// VCC_AUTO 1 = measure the real 5 V every few pings and use it (ADC_VREF_X100 is then only
+// the fallback). It uses the ATmega328P's internal 1.1 V bandgap, which varies a few %
+// from chip to chip. For an exact value measure the 5 V pin with a meter and set
+// VCC_TRIM_X1000 = 1000 * meter / reported, e.g. the meter says 4.70 V and the startup
+// message says 4.62 V: 1000 * 470 / 462 = 1017.
+#define VCC_AUTO             1
+#define VCC_TRIM_X1000       1000UL
 
 // NTC on A2 (shield v3.2 connector J4): 10k pull-up to VDD, NTC to GND. Ratiometric,
 // valid as long as the shield's VDD (IOREF) equals the ADC reference (Uno: both 5 V).

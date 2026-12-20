@@ -603,10 +603,69 @@ static uint16_t adcRead10(uint8_t ch) {
   return v;
 }
 
+// The real AVcc in 10 mV: measure the internal 1.1 V bandgap against AVcc.
+// The bandgap needs ~70 us to settle after it is selected: the first 4 conversions are dropped.
+static uint16_t readVccX100() {
+  ADMUX  = _BV(REFS0) | 0x0E;                          // AVcc reference, input = 1.1 V bandgap
+  ADCSRA = _BV(ADEN) | _BV(ADIF) | _BV(ADPS2) | _BV(ADPS1) | _BV(ADPS0);
+  uint16_t sum = 0;
+  for (uint8_t k = 0; k < 8; k++) {
+    ADCSRA |= _BV(ADSC);
+    while (ADCSRA & _BV(ADSC));
+    if (k >= 4) sum += ADC;
+  }
+  if (sum < 4) return 0;
+  return (uint16_t)((1100UL * 1023UL * 4UL / 10UL + sum / 2) / sum);   // 1.1 V * 1023 / reading
+}
+
+// ADC reference (the Arduino's 5 V) in 10 mV: measured every few pings with VCC_AUTO,
+// else the fixed ADC_VREF_X100. On USB the 5 V is often only 4.6-4.9 V, which made VDRV read high.
+static uint16_t vrefX100 = ADC_VREF_X100;
+
+// "<prefix>4.62<suffix>" -- for messages that carry a voltage
+static void sendTextX100P(PGM_P prefix, uint16_t v, PGM_P suffix) {
+  char d[6];
+  uint8_t k = 0;
+  uint16_t ip = v / 100;
+  if (ip >= 10) d[k++] = '0' + (ip / 10) % 10;
+  d[k++] = '0' + ip % 10;
+  d[k++] = '.';
+  d[k++] = '0' + (v / 10) % 10;
+  d[k++] = '0' + v % 10;
+  uint16_t n = strlen_P(prefix) + k + strlen_P(suffix);
+  txBegin(PKT_TEXT, n);
+  while (pgm_read_byte(prefix)) txByte(pgm_read_byte(prefix++));
+  for (uint8_t i = 0; i < k; i++) txByte(d[i]);
+  while (pgm_read_byte(suffix)) txByte(pgm_read_byte(suffix++));
+  txEnd();
+}
+
+static void updateVref() {
+#if VCC_AUTO
+  static bool warned;
+  const uint32_t v = (uint32_t)readVccX100() * VCC_TRIM_X1000 / 1000UL;
+  if (v >= 400 && v <= 560) {
+    vrefX100 = (uint16_t)v;
+  } else if (!warned) {
+    warned = true;
+    vrefX100 = ADC_VREF_X100;
+    sendTextP(PSTR("WARN could not measure the Arduino's 5 V supply: VDRV is calculated with ADC_VREF_X100 from settings.h"));
+  }
+#endif
+}
+
+static void reportVref() {
+#if VCC_AUTO
+  sendTextX100P(PSTR("Arduino 5 V supply measured: "), vrefX100, PSTR(" V (VDRV reading uses it)"));
+#else
+  sendTextX100P(PSTR("VDRV reading assumes a "), vrefX100, PSTR(" V supply (ADC_VREF_X100, VCC_AUTO is off)"));
+#endif
+}
+
 static uint16_t readVdrvX100() {
 #if VDRV_SENSE
   const uint32_t a = adcRead10(1);
-  return (uint16_t)((a * ADC_VREF_X100 * (VDRV_DIV_TOP_K + VDRV_DIV_BOTTOM_K) + 511UL * VDRV_DIV_BOTTOM_K)
+  return (uint16_t)((a * vrefX100 * (VDRV_DIV_TOP_K + VDRV_DIV_BOTTOM_K) + 511UL * VDRV_DIV_BOTTOM_K)
                     / (1023UL * VDRV_DIV_BOTTOM_K));
 #else
   return VDRV_NONE;
@@ -632,8 +691,8 @@ static void ping() {
   // VDRV just before the burst (the charged level), temperature every few pings
   static int16_t  tempX100 = TEMP_NONE;
   static uint8_t  tempCountdown;
+  if (!tempCountdown) { updateVref(); tempX100 = readTempX100(); tempCountdown = NTC_EVERY_PINGS; }
   const uint16_t vdrvX100 = readVdrvX100();
-  if (!tempCountdown) { tempX100 = readTempX100(); tempCountdown = NTC_EVERY_PINGS; }
   tempCountdown--;
   ADMUX = _BV(REFS0) | _BV(ADLAR);     // back to ADC0, 8-bit (left-adjusted) for the echo
 
@@ -752,6 +811,9 @@ void setup() {
 
   sei();
   sendTextP(PSTR("Open Echo firmware " FW_VERSION));
+  updateVref();
+  ADMUX = _BV(REFS0) | _BV(ADLAR);     // back to ADC0, 8-bit, for the echo
+  reportVref();
   if (!fromEeprom) sendTextP(PSTR("Using default settings (nothing saved in EEPROM for this firmware version)"));
   checkChip();
   sendSettings();

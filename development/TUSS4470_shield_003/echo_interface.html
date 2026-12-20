@@ -1471,7 +1471,7 @@ class SimSonarLink extends DeviceLink {
     const gain = [1.5, 1, 2, 1.25][s.lna_gain] || 1;
     // at resonance the transducer rings longer and louder and sends/receives more; the filter scales what is received
     const { t: R, filt } = simResponse(s);
-    // drive capacitor: recharge C*V/I after every burst (2 µF on the shield); a partly charged one gives a weaker ping
+    // drive capacitor: recharge C*V/I after every burst (VDRV_CAP_F on the shield); a partly charged one gives a weaker ping
     const now = performance.now(), hiZ = !!(s.vdrv_reg & 0x20);
     const volts = (s.vdrv_reg & 0x0F) + 5, need = VDRV_CAP_F * volts / (s.vdrv_reg & 0x10 ? 0.02 : 0.01) * 1000 * Math.min(1, 0.3 + s.burst_pulses / 30);
     const since = this.lastPing ? now - this.lastPing - n * samplePeriod(s.adc_prescaler) * 1000 : 1e9;
@@ -2031,7 +2031,7 @@ const FW_DEFAULTS = {
 };
 const V3_PARAMS = ['bpf2_reg', 'logamp_reg', 'dev_ctrl2', 'vdrv_wait'];
 const RAW_REGS = ['bpf_reg', 'bpf2_reg', 'logamp_reg', 'dev_ctrl2', 'vdrv_reg'];
-const VDRV_CAP_F = 2e-6;     // charge capacitor on the Open Echo shield (C6)
+const VDRV_CAP_F = 10e-6;    // VDRV reservoir capacitor on the Open Echo shield (v3.2: C21 10 µF; v3: C6 2 µF)
 
 // receive filter: one value = BPF_CONFIG_1 in bits 7:0 + the centre trim of BPF_CONFIG_2 in bits 11:8
 // (the trim only counts with bit 7, "override factory trim": datasheet table 7-2, extended range)
