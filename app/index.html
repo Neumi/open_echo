@@ -1099,6 +1099,9 @@ class BridgeDevice {
   get label() { return this.d.label; }
 }
 
+/** Access-point address of the UNO R4 WiFi firmware: the bridge address preset on first use. */
+const R4_WIFI_ADDR = '192.168.4.1';
+
 function bridgeAddrToBase(text) {
   let a = (text || '').trim();
   if (!a) return '';
@@ -3073,7 +3076,8 @@ async function refreshPorts() {
       sel.add(new Option(portLabel(p) + (inUse ? ' — in use' : '')));
     }
     if (!S.ports.length) {
-      sel.add(new Option(hasSerial ? 'No device yet — press Connect' : BRIDGE.ok ? 'No device on the bridge' : 'Bridge not reachable'));
+      sel.add(new Option(hasSerial ? 'No device yet — press Connect' : BRIDGE.ok ? 'No device on the bridge'
+        : BRIDGE.base === bridgeAddrToBase(R4_WIFI_ADDR) ? 'Sonar not reachable — join its OpenEcho WiFi' : 'Bridge not reachable'));
     } else {
       const remembered = prefs.get(r.key, '');
       let i = S.ports.indexOf(r.link?.port || prev);
@@ -4819,7 +4823,11 @@ function updateNmeaHint() {
 // =============================================================================
 function updateBridgeUi() {
   const b = BRIDGE, rec = b.info && b.info.recording;
-  $('bridgeHint').textContent = b.err ? b.err
+  const r4Idle = !b.ok && b.base === bridgeAddrToBase(R4_WIFI_ADDR) && location.protocol !== 'https:';
+  $('bridgeHint').textContent = r4Idle
+    ? `${R4_WIFI_ADDR} is the UNO R4 WiFi sonar. Not connected: join its "OpenEcho-xxxx" WiFi (password openecho), ` +
+      'then it appears in the Sonar port list within a few seconds. Not needed for USB, or replace it with the address of a bridge.'
+    : b.err ? b.err
     : b.ok ? `Connected to ${b.info.host} (bridge ${b.info.version}${b.own ? ', this page comes from it' : ''}): ` +
              `${b.list.length} device${b.list.length === 1 ? '' : 's'}. They appear in the Sonar${mappingOn() ? ' and GPS' : ''} port list.`
     : 'Optional: address of a computer running open_echo_bridge.py (serial ports, UDP sources, network NMEA output, recording), or 192.168.4.1 when this computer is connected to the WiFi of an UNO R4 WiFi sonar.';
@@ -4880,7 +4888,10 @@ async function initBridge() {
       if (info && info.app === 'open_echo_bridge') BRIDGE.own = true;
     } catch (_) { /* plain web server or GitHub Pages */ }
   }
-  const saved = prefs.get('bridge_addr', '');
+  // Never set before: preset the UNO R4 WiFi address, unless the page comes from a bridge (that one is the
+  // default then) or over HTTPS (GitHub Pages can't reach devices on the local network anyway).
+  const stored = prefs.get('bridge_addr', null);
+  const saved = stored !== null ? stored : (!BRIDGE.own && location.protocol !== 'https:' ? R4_WIFI_ADDR : '');
   $('bridgeAddr').placeholder = BRIDGE.own ? `${location.host} (this page's bridge)` : 'e.g. localhost:8080, or 192.168.4.1 (UNO R4 WiFi)';
   $('bridgeAddr').value = saved;
   BRIDGE.base = bridgeAddrToBase(saved) || (BRIDGE.own ? new URL('./', location.href).href : '');
