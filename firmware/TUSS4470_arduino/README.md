@@ -61,7 +61,7 @@ sampling, so a ping can be up to 20000 samples long (≈ 190 m of water at the f
 
 ## UNO R4 (WiFi and Minima)
 
-- **Ping size:** at most 12000 samples (≈ 115 m), because one ping is held in RAM before it's sent.
+- **Ping size:** at most 12000 samples (≈ 115 m at the finest sample period), because one ping is held in RAM before it's sent.
 - **Sample timing:** the same sample period as the Uno R3 (13 µs × prescaler / 16), so depths match. The timing
   comes from the CPU cycle counter. An interrupt can delay a single sample by a few µs, but the schedule doesn't
   drift.

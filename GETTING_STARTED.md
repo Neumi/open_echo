@@ -186,7 +186,7 @@ board in the Arduino IDE and upload.
 | Connection | USB (serial) | USB (serial) **and WiFi at the same time** | USB (serial) |
 | WiFi | – | Opens its **own WiFi network** (access point) at start-up, automatically | – |
 | How the echo is sent | **Streamed while sampling:** each sample goes out the moment it's measured | **Recorded first, then sent:** the whole ping is stored in RAM, then sent | like the R4 WiFi |
-| Max. samples per ping | 20000 (≈ 190 m range at the finest sample period) | 12000 (≈ 115 m) | 12000 (≈ 115 m) |
+| Max. samples per ping | 20000 (≈ 190 m at 13 µs per sample) | 12000 (≈ 115 m at 13 µs per sample) | 12000 (≈ 115 m at 13 µs per sample) |
 | Pings per second (defaults, 1800 samples) | about 30 (calculated) | about 19–20 over USB (calculated), **about 5 over WiFi** (measured) | about 19–20 (calculated) |
 | Interface | Web page over USB | Web page over WiFi (USB: see the known problem below) | Web page over USB |
 
@@ -206,7 +206,9 @@ automatically**: at power-up the board opens its own WiFi network (`OpenEcho-xxx
 working at the same time, so you can use either.
 
 The R4 stores each ping in its RAM and sends it after the ping. That's why the maximum is 12000
-samples (about 115 m) instead of 20000.
+samples (about 115 m at 13 µs per sample) instead of 20000. The interface lets you enter up to 20000 on
+every board; above 12000 the R4 refuses the value and the log shows "ERR num_samples out of range for
+this board". For more range on the R4, use a longer sample period instead (26 µs: 12000 samples ≈ 230 m).
 
 **Why WiFi is slower:** inside the UNO R4 WiFi, the main chip talks to its WiFi chip (an ESP32)
 over a serial link at only 115200 baud. That's about 10 KB per second, which at 1800 samples per
