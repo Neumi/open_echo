@@ -17,9 +17,13 @@ For hardware setup and flashing the firmware, see the [getting started guide](..
 
 | | How | Needs |
 |---|---|---|
-| **USB, directly** | Open `echo_interface.html`, press **Connect**, pick the Arduino's port. | Chrome, Edge or Opera on a desktop computer (Web Serial). |
-| **UNO R4 WiFi, over its own WiFi** | Join the board's `OpenEcho-xxxx` network, open `echo_interface.html` **as a file**, the bridge address `192.168.4.1` (**Settings → Bridge**) is preset. | Any modern browser. |
+| **USB, directly** | Open the downloaded `echo_interface.html` (or the hosted copy), press **Connect**, pick the Arduino's port. | Chrome, Edge or Opera on a desktop computer (Web Serial). |
+| **UNO R4 WiFi, over its own WiFi** | Download `echo_interface.html`, join the board's `OpenEcho-xxxx` network, open the downloaded file. The bridge address `192.168.4.1` (**Settings → Bridge**) is preset. | Any modern browser. |
 | **Through the Python bridge** | Run `open_echo_bridge.py` on the computer the board is plugged into, open `http://<that-computer>:8080`. | Python 3 on the bridge computer, any browser on the viewing device (also tablets and phones). |
+
+**Downloading the interface:** open [`echo_interface.html`](echo_interface.html) on GitHub and click **Download raw
+file** (the download icon at the top right of the file), then double-click the downloaded file to open it in your
+browser. If you downloaded the whole repository, you already have it.
 
 All three work the same way inside the page: the sonar appears in the port list, and every setting can be
 changed and saved. The bridge and the UNO R4 WiFi only pass the bytes through; the protocol is the same as
@@ -28,13 +32,14 @@ over USB.
 > **Hosted copy:** the same page is hosted at <https://neumi.github.io/open_echo/app/>. It works over USB and
 > with a bridge on the same computer (`localhost`). It can't reach the UNO R4 WiFi or a bridge on another
 > computer: the hosted page is served over HTTPS, and browsers block connections from HTTPS pages to
-> plain-HTTP devices on the local network. For those, open the file from this folder.
+> plain-HTTP devices on the local network. For those, download `echo_interface.html` and open it
+> from your computer.
 
 ---
 
 ## 1. USB, directly
 
-1. Open `echo_interface.html` (double-click it).
+1. Open the downloaded `echo_interface.html` (double-click it) in Chrome, Edge or Opera.
 2. Plug in the Arduino and press **Connect**. Pick its port in the browser's list.
 3. Next time the page reconnects by itself (**Settings → Devices → Connect automatically**).
 
@@ -47,10 +52,11 @@ The **log** (**Settings → Advanced → Log**) shows the firmware's messages: t
 
 ## 2. UNO R4 WiFi, over its own WiFi
 
-1. Power the board. A WiFi network **`OpenEcho-xxxx`** appears (password **`openecho`**).
-2. Connect the computer to it.
-3. Open `echo_interface.html` from this folder **as a file**.
-4. **Settings → Bridge**: the address **`192.168.4.1`** is preset (enter it again if you changed it). The sonar appears as *Open Echo UNO R4 WiFi · bridge* and
+1. Download `echo_interface.html` first: there's no internet while you're on the board's WiFi.
+2. Power the board. A WiFi network **`OpenEcho-xxxx`** appears (password **`openecho`**).
+3. Connect the computer to it.
+4. Double-click the downloaded `echo_interface.html` to open it in a modern browser.
+5. **Settings → Bridge**: the address **`192.168.4.1`** is preset (enter it again if you changed it). The sonar appears as *Open Echo UNO R4 WiFi · bridge* and
    connects.
 
 Over WiFi the board sends about 5 pings per second at 1800 samples, because of its internal 115200 baud link

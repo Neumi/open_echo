@@ -284,10 +284,12 @@ Like the UNO R4 WiFi, without WiFi: USB only, buffered pings.
 
 ## 6. Using the web interface
 
-The interface is one HTML file: [`web_interface/echo_interface.html`](web_interface/). Nothing to
-install.
+The interface is one HTML file: [`web_interface/echo_interface.html`](web_interface/echo_interface.html).
+Nothing to install.
 
-1. **Open it:** double-click `echo_interface.html` (opens in your browser). Use **Chrome, Edge
+1. **Download and open it:** open the link above on GitHub and click **Download raw file** (the
+   download icon at the top right of the file). If you downloaded the whole repository, you already
+   have it. Then double-click the file on your computer to open it in your browser. Use **Chrome, Edge
    or Opera**: Firefox and Safari have no Web Serial. The same page is also hosted at
    <https://neumi.github.io/open_echo/app/>. The hosted page works over USB and with a bridge on
    the same computer, but not with the UNO R4 WiFi over WiFi (see [section 7](#7-connecting-the-uno-r4-wifi-over-wifi)).
@@ -324,7 +326,8 @@ reachable. The address is remembered. If you only use USB, the preset doesn't ge
 page simply finds no sonar there. Clear the field to switch it off completely.
 
 > **Hosted page:** <https://neumi.github.io/open_echo/app/> can only use a bridge on the same
-> computer (`localhost`). For an UNO R4 WiFi or a bridge on another computer, open the HTML file.
+> computer (`localhost`). For an UNO R4 WiFi or a bridge on another computer, download
+> `echo_interface.html` and open it from your computer ([how to](#6-using-the-web-interface)).
 
 ### The settings you'll use first
 
@@ -363,10 +366,15 @@ NMEA over the network), see [web_interface/README.md](web_interface/README.md).
 
 ## 7. Connecting the UNO R4 WiFi over WiFi
 
+Before you start, download
+[`web_interface/echo_interface.html`](web_interface/echo_interface.html) to your computer
+([how to](#6-using-the-web-interface)): there's no internet while you're on the board's WiFi.
+
 1. Power the UNO R4 WiFi (USB or VIN). After a few seconds, a WiFi network named
    **`OpenEcho-xxxx`** appears (xxxx is different for every board).
 2. Connect your computer to it. Password: **`openecho`**.
-3. Open **`web_interface/echo_interface.html` as a file** from your computer (double-click).
+3. Double-click the **downloaded `echo_interface.html`** to open it in a modern browser (Chrome,
+   Edge or Opera recommended).
    *The hosted version at neumi.github.io can't connect over WiFi: it's served over HTTPS, and
    browsers block connections from HTTPS pages to devices on the local network.*
 4. Nothing to enter: **Settings → Bridge → Bridge address** is preset to **`192.168.4.1`**. (If
@@ -437,7 +445,7 @@ upload again.
 | The page can't find the Arduino | Use Chrome, Edge or Opera. Close the Arduino IDE's Serial Monitor (only one program can use the port). |
 | UNO R4 WiFi: no `OpenEcho-xxxx` network | Check that you compiled for *UNO R4 WiFi* (not Minima), and that `WIFI_ENABLE` is 1. The log shows "WiFi access point … is on" at start-up. |
 | UNO R4 WiFi: page doesn't connect over USB | Known problem, see [section 5](#5-uno-r3-or-uno-r4-wifi-whats-different-for-you). Use WiFi for now. |
-| UNO R4 WiFi: page doesn't connect over WiFi | Use the HTML **file**, not the hosted page (HTTPS pages can't reach the board). Check that the computer is on the `OpenEcho-xxxx` network and the bridge address is `192.168.4.1`. |
+| UNO R4 WiFi: page doesn't connect over WiFi | Download `echo_interface.html` and open it from your computer ([how to](#6-using-the-web-interface)); the hosted page can't reach the board, because it's served over HTTPS. Check that the computer is on the `OpenEcho-xxxx` network and the bridge address is `192.168.4.1`. |
 | "WARN could not measure the Arduino's 5 V supply" | The board's 5 V couldn't be measured; VDRV is then calculated with 5.00 V. The sonar works normally. |
 
 ---
@@ -448,7 +456,7 @@ upload again.
 |---|---|
 | [`hardware/`](hardware/) | KiCad 10 project (`TUSS4470_shield.kicad_pro`, schematic, PCB) |
 | [`hardware/components/`](hardware/components/) | Project symbols, footprints and 3D models (TUSS4470, DORABO terminals) |
-| [`hardware/production/`](hardware/production/) | Manufacturing files for JLCPCB: Gerber zip, BOM, pick-and-place, netlist |
+| [`hardware/production/`](hardware/production/) | Manufacturing files for PCB assembly services: Gerber zip, BOM, pick-and-place, netlist |
 | [`firmware/TUSS4470_arduino/`](firmware/TUSS4470_arduino/) | Firmware 3.2 for Uno R3, UNO R4 WiFi and UNO R4 Minima ([how it works](firmware/TUSS4470_arduino/README.md)) |
 | [`web_interface/`](web_interface/) | **The interface** (`echo_interface.html`) and the optional Python bridge ([details](web_interface/README.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) | Every change from v3 to v3.2 (hardware, firmware, software) |
