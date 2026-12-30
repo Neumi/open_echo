@@ -39,6 +39,8 @@ The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R
 | **Measurements** | echo on A0, drive voltage (VDRV) on A1, water temperature (NTC) on A2, the Arduino's own 5 V |
 | **Connection** | USB (all boards); WiFi access point on the UNO R4 WiFi |
 
+On the [v3.2 layout](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_pcb&view=pcb), the three analog measurements appear on `J6` pins 1–3. The [schematic](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_sch&view=schematic) labels them `ADC` (A0, echo), `vDRV_ADC` (A1, drive voltage) and `NTC` (A2, water temperature).
+
 **Have a v2 board?** Firmware 3.2 and the web interface work on v2 boards too (the TUSS4470 uses the same Arduino pins); the [getting started guide](GETTING_STARTED.md) has notes for v2 wherever it differs. What changed from v2 to v3.2 is explained [there](GETTING_STARTED.md#2-whats-new-in-v32-compared-to-v2). The full list of changes is in the [changelog](CHANGELOG.md).
 
 ### Recording Window and Real Range
