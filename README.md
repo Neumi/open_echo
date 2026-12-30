@@ -31,6 +31,8 @@ The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R
 
 <img alt="Shield v3.2: jumpers, connectors and solder bridges" src="documentation/images/TUSS4470_shield003_overview.png">
 
+ECAD Forge · [Shield v3.2 schematic](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_sch&view=schematic) · [Shield v3.2 PCB](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_pcb&view=pcb)
+
 | | |
 |---|---|
 | **Drive voltage** | Boost converter, ≈ 34 V with jumper J2 (5–20 V from the TUSS4470's regulator without it), or an external supply up to 40 V on J1 |
@@ -38,8 +40,6 @@ The current board is the **TUSS4470 shield v3.2**. It stacks on an Arduino Uno R
 | **Recording window** | ≈ 190 m on the Uno R3 (20000 samples), ≈ 115 m on the UNO R4 (12000 samples) at the finest setting of 13 µs per sample; up to 8× longer with a coarser one ([why these limits?](#recording-window-and-real-range)) |
 | **Measurements** | echo on A0, drive voltage (VDRV) on A1, water temperature (NTC) on A2, the Arduino's own 5 V |
 | **Connection** | USB (all boards); WiFi access point on the UNO R4 WiFi |
-
-On the [v3.2 layout](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_pcb&view=pcb), the three analog measurements appear on `J6` pins 1–3. The [schematic](https://ecadforge.app/?url=https%3A%2F%2Fgithub.com%2FNeumi%2Fopen_echo%2Fblob%2Fmain%2Fhardware%2FTUSS4470_shield.kicad_sch&view=schematic) labels them `ADC` (A0, echo), `vDRV_ADC` (A1, drive voltage) and `NTC` (A2, water temperature).
 
 **Have a v2 board?** Firmware 3.2 and the web interface work on v2 boards too (the TUSS4470 uses the same Arduino pins); the [getting started guide](GETTING_STARTED.md) has notes for v2 wherever it differs. What changed from v2 to v3.2 is explained [there](GETTING_STARTED.md#2-whats-new-in-v32-compared-to-v2). The full list of changes is in the [changelog](CHANGELOG.md).
 
