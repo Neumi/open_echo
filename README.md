@@ -6,7 +6,7 @@
 
 An ongoing open-source hardware and software project for building sonar systems for testing, boating, bathymetry, and research.
 
-[Getting Started Guide](GETTING_STARTED.md) | [Live App](https://neumi.github.io/open_echo/app/) | [Web Interface](web_interface/) | [Firmware](firmware/TUSS4470_arduino/) | [Hardware Files](hardware/) | [Changelog](CHANGELOG.md) | [Discord](https://discord.com/invite/rerCyqAcrw)
+[Getting Started Guide](GETTING_STARTED.md) | [FAQ](documentation/FAQ.md) | [Live App](https://neumi.github.io/open_echo/app/) | [Web Interface](web_interface/) | [Firmware](firmware/TUSS4470_arduino/) | [Hardware Files](hardware/) | [Changelog](CHANGELOG.md) | [Discord](https://discord.com/invite/rerCyqAcrw)
 
 ## Overview
 
@@ -63,7 +63,7 @@ If you do need a longer window, for example with a strong low-frequency transduc
 4. **Open the interface** in Chrome, Edge or Opera: the [live app](https://neumi.github.io/open_echo/app/) (USB), or [`echo_interface.html`](web_interface/echo_interface.html), downloaded to your computer and opened from there (USB and WiFi).
 5. **Connect:** over USB (Connect button), or with the UNO R4 WiFi over its `OpenEcho-xxxx` WiFi network.
 
-The [getting started guide](GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi.
+The [getting started guide](GETTING_STARTED.md) explains every step in detail, including the differences between the Uno R3 and the UNO R4 WiFi. Common questions about buying, transducers, range and side-scan are answered in the [FAQ](documentation/FAQ.md).
 
 UNO R4 WiFi with a Raymarine CPT-S transducer:
 
@@ -84,7 +84,7 @@ UNO R4 WiFi with a Raymarine CPT-S transducer:
 | [`hardware/`](hardware/) | KiCad 10 project of the v3.2 shield, components and production files |
 | [`firmware/`](firmware/TUSS4470_arduino/) | Firmware 3.2 for Uno R3, UNO R4 WiFi and UNO R4 Minima |
 | [`web_interface/`](web_interface/) | The browser interface (`echo_interface.html`) and the optional Python bridge |
-| [`documentation/`](documentation/) | Images for the documentation |
+| [`documentation/`](documentation/) | [FAQ](documentation/FAQ.md) and images for the documentation |
 | [`deprecated/`](deprecated/) | Previous boards and software, including the **v2 shield** with its PyQt interface |
 | [`development/`](development/) | Experiments in progress (phased array, Doppler, reverse engineering) |
 
